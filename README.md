@@ -77,7 +77,9 @@ python server.py                    # http://127.0.0.1:8799, for https://manga.s
 python server.py --port 8800 --dry-run   # a test copy that never changes AniList
 ```
 
-- Loopback requests without `Cf-*` headers need no sign-in (for tests on this PC).
+- Requests from loopback with `Host: 127.0.0.1:<port>` (or `localhost:<port>`) and none of the headers
+  Cloudflare or the gateway add (`Cf-*`, `X-Forwarded-*`, `X-Sphere-Auth`) need no sign-in (for tests on
+  this PC). A GET/HEAD with a body, or any chunked request, is refused with 400 and the connection closed.
 - Through the tunnel you sign in with **Continue with GitHub** (`%LOCALAPPDATA%\MangaViewer\github.json`:
   `client_id`, `client_secret`, `allowed_ids`; without `allowed_ids` it uses NewsMap's
   `ADMIN_GITHUB_IDS`). The sphere-auth gateway's `X-Sphere-Auth` header also works.
