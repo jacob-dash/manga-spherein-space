@@ -81,6 +81,10 @@ python server.py --port 8800 --dry-run   # a test copy that never changes AniLis
 - Through the tunnel you sign in with **Continue with GitHub** (`%LOCALAPPDATA%\MangaViewer\github.json`:
   `client_id`, `client_secret`, `allowed_ids`; without `allowed_ids` it uses NewsMap's
   `ADMIN_GITHUB_IDS`). The sphere-auth gateway's `X-Sphere-Auth` header also works.
+- A sphere-auth **guest link** (`amr: ["guest"]`) can browse and read, but sees AniList as not connected
+  and cannot change progress.
+- `/img` follows no redirects, passes on only JPEG/PNG/WebP/GIF/AVIF (up to 20 MB), and sends a sandbox CSP.
+  The app page's CSP allows its inline script by hash, worked out from `index.html` on every change.
 - The AniList token is NewsMap's `data/anilist.json`, opened with DPAPI as the same Windows user. It
   never reaches the page, and neither does the AniList account name.
 - State lives in `%LOCALAPPDATA%\MangaViewer\` (`sessions.json`, `sources.json`, `server.log`), and

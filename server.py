@@ -30,6 +30,7 @@ import argparse
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -93,8 +94,19 @@ HEADERS = {
     "X-Robots-Tag": "noindex, nofollow",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",   # page images are asked for without saying which site shows them
-    "X-Frame-Options": "SAMEORIGIN",
+    "X-Frame-Options": "DENY",
+    # The strict default (JSON, icons, the sign-in pages); the app page and /img set their own.
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; "
+                               "base-uri 'none'; form-action 'none'",
 }
+# The app page: its inline script is allowed by hash (worked out from index.html as it is on disk),
+# so an injected <script> or event handler never runs. Page images come from changing hosts, hence https:.
+APP_CSP = ("default-src 'self'; script-src 'self' {hashes}; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; "
+           "connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+# A relayed page image: never a document that can run anything, even if opened on its own.
+IMG_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"}
+IMAGE_MAX = 20_000_000
 DRY_RUN = False   # --dry-run: AniList changes are logged, not sent
 
 
@@ -383,7 +395,9 @@ class Gate:
         p = sphere_identity(token, host)
         if not p or str(p.get("sub")) not in self.config()["allowed_ids"]:
             return None
-        return {"id": str(p["sub"]), "login": str(p.get("login") or ""), "avatar": "", "sphere": True}
+        # A guest link is signed with the owner's id: it may read manga, never see or change the owner's AniList.
+        amr = p.get("amr") if isinstance(p.get("amr"), list) else []
+        return {"id": str(p["sub"]), "login": str(p.get("login") or ""), "avatar": "", "sphere": True, "guest": "guest" in amr}
 
     def sign_out(self, token):
         with self.lock:
@@ -423,7 +437,9 @@ def anilist(query, variables, token=None):
         data = json.loads(body)
     except ValueError:
         raise Upstream(f"AniList answered {status}") from None
-    if data.get("errors") and not data.get("data"):
+    # A refused request (429 rate limit and the like) still carries "data" with every field null:
+    # treat any error status as a failure, or callers would trip over the nulls.
+    if data.get("errors") and (status >= 400 or not data.get("data")):
         if status == 404:
             raise Problem(404, "That title was not found.")
         raise Upstream(f"AniList: {str(data['errors'][0].get('message'))[:120]}")
@@ -985,12 +1001,30 @@ def _warm(al_id, titles):
 
 # --------------------------------------------------------- image relay ----
 
+RELAY_HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+
+
 def relay_allowed(url):
-    parts = urlsplit(url)
-    host = (parts.hostname or "").lower()
-    if parts.scheme != "https":
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        parts.port   # raises ValueError for a port that is not a number
+    except ValueError:
+        return False
+    # A plain DNS name only: no percent-escapes or other characters http.client would read differently.
+    if parts.scheme != "https" or parts.username is not None or not RELAY_HOST.fullmatch(host):
         return False
     return host.endswith(".mangadex.network") or host == "uploads.mangadex.org" or host in wc_image_hosts
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """An allowed image host may not send the relay on somewhere else (another site, or this PC's own services)."""
+
+    def redirect_request(self, *_args, **_kw):
+        return None   # urllib then raises HTTPError for the 3xx
+
+
+relay_opener = urllib.request.build_opener(_NoRedirect)
 
 
 # -------------------------------------------------------------- server ----
@@ -1049,6 +1083,19 @@ def asset(path):
     return found.get()
 
 
+_csp_memo = {}
+INLINE_SCRIPT = re.compile(rb"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", re.S | re.I)
+
+
+def app_csp(raw, etag):
+    """APP_CSP with the sha256 of every inline <script> in this version of index.html."""
+    if etag not in _csp_memo:
+        hashes = " ".join(f"'sha256-{base64.b64encode(hashlib.sha256(s).digest()).decode()}'" for s in INLINE_SCRIPT.findall(raw))
+        _csp_memo.clear()
+        _csp_memo[etag] = APP_CSP.format(hashes=hashes)
+    return _csp_memo[etag]
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     # On Windows SO_REUSEADDR lets a second copy bind the same port; take it exclusively instead.
@@ -1065,8 +1112,13 @@ class Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+def digits(value, longest=9):
+    """Plain ASCII digits only (str.isdigit also says yes to '²' and other digits int() refuses)."""
+    return value.isascii() and value.isdigit() and len(value) <= longest
+
+
 def int_arg(value, low, high, default):
-    return int(value) if value.isdigit() and low <= int(value) <= high else default
+    return int(value) if digits(value) and low <= int(value) <= high else default
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1102,6 +1154,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, "Not found")
         body, etag = found
         extra = {"Cache-Control": cache, "ETag": etag}
+        if content_type.startswith("text/html"):
+            extra["Content-Security-Policy"] = app_csp(body, etag)
         if etag in self.headers.get("If-None-Match", ""):
             return self.send(304, b"", content_type, extra)
         return self.send(200, body, content_type, extra)
@@ -1237,6 +1291,8 @@ class Handler(BaseHTTPRequestHandler):
                 gate.sign_out(self.cookie(SESSION_COOKIE))
                 return self.json(200, {"ok": True}, {"Set-Cookie": self.cookie_header(SESSION_COOKIE, "", 0)})
             if path == "/api/read":
+                if user.get("guest"):
+                    raise Problem(403, "A guest link cannot change AniList.")
                 media_id, chapter = data.get("id"), data.get("ch")
                 if not isinstance(media_id, int) or media_id <= 0:
                     raise Problem(400, "Unknown title")
@@ -1249,10 +1305,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/img":
             return self.relay(one("u"))
         if path == "/api/me":
-            return self.json(200, {"local": bool(user.get("local")), "dry": DRY_RUN})
+            return self.json(200, {"local": bool(user.get("local")), "guest": bool(user.get("guest")), "dry": DRY_RUN})
         if path == "/api/reading":
+            if user.get("guest"):   # the owner's AniList stays private: shown as not connected
+                return self.json(200, {"connected": False, "entries": []})
             return self.json(200, reading(one("refresh") == "1"))
         if path == "/api/lists":
+            if user.get("guest"):
+                return self.json(200, {"connected": False, "lists": {s: [] for s in LIST_STATUSES}})
             return self.json(200, all_lists(one("refresh") == "1"))
         if path == "/api/find":
             q = one("q")[:100]
@@ -1267,15 +1327,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/updates":
             return self.json(200, {"items": md_updates()})
         if path == "/api/info":
-            if not one("id").isdigit():
+            if not digits(one("id")):
                 raise Problem(400, "Unknown title")
             return self.json(200, info(int(one("id"))))
         if path == "/api/chapters":
-            if not one("id").isdigit():
+            if not digits(one("id")):
                 raise Problem(400, "Unknown title")
-            titles = [t[:150] for t in dict.fromkeys(t.strip() for t in query.get("t") or [] if t.strip())][:3]
             picks = {"md": one("md") if UUID.fullmatch(one("md")) else None, "wc": one("wc") if ULID.fullmatch(one("wc")) else None}
-            if not titles and not any(picks.values()):
+            titles = []
+            if not any(picks.values()):
+                # The titles always come from AniList, never the request: a made-up title could otherwise
+                # store a wrong match in sources.json for 14 days (and only real AniList ids get stored).
                 m = info(int(one("id")))
                 titles = [t for t in dict.fromkeys([m["romaji"], m["english"], m["title"]]) if t][:3]
             return self.json(200, chapters(int(one("id")), titles, picks, one("refresh") == "1"))
@@ -1294,14 +1356,17 @@ class Handler(BaseHTTPRequestHandler):
         if urlsplit(target).hostname in wc_image_hosts:
             headers["Referer"] = WEEB + "/"
         try:
-            with urllib.request.urlopen(urllib.request.Request(target, headers=headers), timeout=30) as r:
-                kind = r.headers.get("Content-Type", "")
-                if not kind.startswith("image/"):
+            with relay_opener.open(urllib.request.Request(target, headers=headers), timeout=30) as r:
+                # Raster images only: an SVG (or anything else) could run script under this site's name.
+                kind = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
+                if kind not in IMAGE_TYPES:
                     return self.send(502, "Not an image")
-                data = r.read(25_000_000)
-        except (urllib.error.URLError, OSError, ValueError):
+                data = r.read(IMAGE_MAX + 1)
+                if len(data) > IMAGE_MAX:
+                    return self.send(502, "Image too large")
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
             return self.send(502, "Image unavailable")
-        return self.send(200, data, kind, {"Cache-Control": "private, max-age=86400"})
+        return self.send(200, data, kind, {"Cache-Control": "private, max-age=86400", "Content-Security-Policy": IMG_CSP})
 
 
 def watch_for_stalls():
