@@ -1,0 +1,1623 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#1b1a18">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Manga">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.svg">
+<link rel="preconnect" href="https://s4.anilist.co">
+<title>Manga</title>
+<style>
+/* AnimeViewer's look (NewsMap's charcoal, off-white and terracotta) with DoujinVault's reader and page grid. */
+:root {
+    --bg: #1b1a18; --surface: #22211e; --surface-2: #2a2926; --surface-3: #33312d; --border: #3a3834; --border-strong: #4a4742;
+    --text: #ece8e1; --text-2: #b8b2a8; --muted: #8a847a; --accent: #d97757; --accent-soft: rgba(217, 119, 87, .16);
+    --ok: #7fbf8f; --bad: #e06c6c; --al: #3db4f2;
+    --font: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", sans-serif;
+    --gl: max(16px, env(safe-area-inset-left), min(3.6vw, 56px)); --gr: max(16px, env(safe-area-inset-right), min(3.6vw, 56px));
+    --top: env(safe-area-inset-top); --head: calc(54px + var(--top));
+    --nav: calc(58px + env(safe-area-inset-bottom));
+    --gap: 12px; --poster: 120px; --wide: 262px;
+}
+@media (min-width: 860px) {
+    :root { --head: 64px; --nav: 0px; --gap: 16px;
+        --poster: clamp(140px, calc((100vw - 2 * min(3.6vw, 56px) - 7 * 16px) / 8.4), 215px);
+        --wide: clamp(260px, calc((100vw - 2 * min(3.6vw, 56px) - 3 * 16px) / 4.25), 420px); }
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html { -webkit-text-size-adjust: 100%; background: var(--bg); }
+body { margin: 0; min-height: 100dvh; background: var(--bg); color: var(--text); font: 15px/1.45 var(--font); -webkit-font-smoothing: antialiased; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+a { color: inherit; text-decoration: none; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+[hidden] { display: none !important; }
+svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+img { -webkit-user-drag: none; user-select: none; }
+
+/* ---------- top bar ---------- */
+header { position: fixed; top: 0; left: 0; right: 0; z-index: 20; height: var(--head); padding: var(--top) var(--gr) 0 var(--gl); display: flex; align-items: center; gap: 10px; background: var(--bg); border-bottom: 1px solid var(--border); transition: background-color .2s, border-color .2s; }
+body.over header { background: transparent; border-color: transparent; }
+body.over header::before { content: ""; position: absolute; inset: 0 0 -30px; z-index: -1; background: linear-gradient(rgba(10,10,9,.78), transparent); pointer-events: none; }
+.iconbtn { flex: none; width: 40px; height: 40px; border: 0; border-radius: 50%; background: none; display: grid; place-items: center; padding: 0; color: var(--text); }
+.iconbtn:active { background: var(--surface-2); }
+.brand { display: flex; align-items: center; gap: 7px; flex: none; height: 38px; padding-right: 6px; font-weight: 800; font-size: 19px; letter-spacing: -.6px; color: var(--text); }
+.brand svg { width: 22px; height: 22px; transition: transform .2s; }
+.brand:hover svg { transform: scale(1.12); }
+@media (max-width: 859px) { body.tooled .brand span { display: none; } }
+@media (min-width: 860px) and (max-width: 1239px) { body.tooled .brand span { display: none; } }
+#searchForm { position: relative; margin-left: auto; display: flex; align-items: center; flex: none; }
+#searchForm .glass { position: absolute; left: 12px; color: var(--muted); width: 18px; height: 18px; pointer-events: none; }
+#q { width: 0; height: 40px; padding: 0; border: 1px solid transparent; border-radius: 999px; background: var(--surface-2); outline: none; font-size: 16px; opacity: 0; -webkit-appearance: none; appearance: none; transition: border-color .15s; }
+#q:focus { border-color: var(--accent); }
+#q::placeholder { color: var(--muted); }
+#q::-webkit-search-cancel-button { display: none; }
+#qClear { position: absolute; right: 4px; width: 32px; height: 32px; }
+#searchBtn { display: grid; }
+body.searching .brand { display: none; }
+body.searching #searchForm { flex: 1; }
+body.searching #searchBtn { display: none; }
+body.searching #q { width: 100%; padding: 0 40px 0 40px; opacity: 1; }
+body:not(.searching) #searchForm .glass, body:not(.searching) #qClear { display: none; }
+#cancelSearch { display: none; flex: none; border: 0; background: none; color: var(--accent); font-weight: 600; padding: 0 2px 0 4px; }
+body.searching #cancelSearch { display: block; }
+
+nav#tabs { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; height: var(--nav); padding: 0 var(--gr) env(safe-area-inset-bottom) var(--gl); display: flex; background: var(--surface); border-top: 1px solid var(--border); }
+nav#tabs a { position: relative; flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; color: var(--muted); font-size: 11px; font-weight: 550; }
+nav#tabs a svg { width: 23px; height: 23px; }
+nav#tabs a.on { color: var(--accent); }
+nav#tabs a.on svg { fill: var(--accent-soft); }
+nav#tabs a.on::before { content: ""; position: absolute; top: -1px; width: 28px; height: 3px; border-radius: 0 0 3px 3px; background: var(--accent); }
+main { padding: var(--head) 0 calc(var(--nav) + 28px); }
+body.flush main { padding-top: 0; }
+.pad { padding-left: var(--gl); padding-right: var(--gr); }
+section.view { animation: fade .18s ease-out; }
+@keyframes fade { from { opacity: 0; } }
+@media (min-width: 860px) {
+    header { gap: 14px; }
+    nav#tabs { position: static; height: auto; padding: 0; background: none; border: 0; gap: 2px; margin-left: 2px; align-items: center; }
+    nav#tabs a { flex: none; height: 38px; white-space: nowrap; flex-direction: row; gap: 7px; padding: 0 14px; border-radius: 999px; font-size: 14px; color: var(--text-2); }
+    nav#tabs a:hover { color: var(--text); background: rgba(236,232,225,.07); }
+    nav#tabs a svg { width: 17px; height: 17px; }
+    nav#tabs a.on { background: var(--accent-soft); }
+    nav#tabs a.on::before { display: none; }
+    #searchBtn, #cancelSearch, body.searching #cancelSearch { display: none; }
+    #searchForm, body.searching #searchForm { flex: 0 1 340px; }
+    #q, body.searching #q { width: 100%; padding: 0 38px 0 40px; opacity: 1; }
+    body.over #q { background: rgba(27,26,24,.6); }
+    #searchForm .glass, body:not(.searching) #searchForm .glass { display: block; }
+    body:not(.searching) #qClear { display: grid; }
+    body.searching .brand { display: flex; }
+    main { padding-bottom: 56px; }
+}
+
+/* ---------- shared ---------- */
+.sec { margin-top: 24px; }
+@media (min-width: 860px) { .sec { margin-top: 34px; } }
+.sec h2 { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; font-size: 18px; font-weight: 750; letter-spacing: -.2px; }
+@media (min-width: 860px) { .sec h2 { font-size: 21px; margin-bottom: 14px; } }
+.sec h2 small { color: var(--muted); font-weight: 500; font-size: 13px; letter-spacing: 0; }
+.sec h2 .more { margin-left: auto; color: var(--muted); font-size: 13.5px; font-weight: 600; background: none; border: 0; padding: 0; }
+.sec h2 .more:active, .sec h2 .more:hover { color: var(--accent); }
+.note { color: var(--muted); padding: 16px 0; margin: 0; }
+.note.bad { color: var(--bad); }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 0 20px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); color: var(--text); font-weight: 650; white-space: nowrap; transition: transform .12s, background-color .15s, filter .15s; }
+.btn:active { transform: scale(.97); }
+.btn:hover { filter: brightness(1.1); }
+.btn:disabled { opacity: .4; pointer-events: none; }
+.btn.primary { background: var(--text); border-color: var(--text); color: var(--bg); }
+.btn.primary:hover { filter: brightness(.92); }
+.btn.ghost { background: rgba(236,232,225,.14); border-color: transparent; }
+.btn svg { width: 18px; height: 18px; }
+.seg { display: inline-flex; padding: 3px; gap: 2px; border-radius: 12px; background: var(--surface-2); }
+.seg button { min-height: 38px; padding: 0 15px; border: 0; border-radius: 9px; background: none; color: var(--text-2); font-weight: 650; font-size: 14px; white-space: nowrap; }
+.seg button[aria-pressed="true"] { background: var(--surface-3); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.3); }
+.seg button:disabled { opacity: .35; }
+.seg button small { font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; margin-left: 4px; }
+.chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; font-size: 12.5px; color: var(--text-2); background: var(--surface-2); white-space: nowrap; }
+.chip.accent { color: var(--accent); background: var(--accent-soft); }
+.chip.ok { color: var(--ok); background: rgba(127,191,143,.12); }
+.chip.al { color: var(--al); background: rgba(61,180,242,.12); }
+.skel { background: var(--surface); border-radius: 10px; }
+
+/* Rails */
+.rail { display: flex; gap: var(--gap); overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none;
+    margin: -8px var(--gr) -4px var(--gl); padding: 8px 0 12px;
+    -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 var(--fl, 0px), #000 calc(100% - var(--fr, 0px)), transparent 100%);
+    mask-image: linear-gradient(90deg, transparent 0, #000 var(--fl, 0px), #000 calc(100% - var(--fr, 0px)), transparent 100%); }
+.rail::-webkit-scrollbar { display: none; }
+.rail > * { flex: none; }
+.inpad .rail { margin: -8px 0 -4px; }
+@media (hover: hover) { .rail { cursor: grab; } .rail.dragging { cursor: grabbing; } .rail.dragging a { pointer-events: none; } }
+.arrows { display: none; gap: 6px; }
+@media (hover: hover) and (min-width: 860px) { .arrows { display: inline-flex; } }
+.arrows button { width: 34px; height: 34px; border-radius: 50%; border: 1px solid var(--border); background: var(--surface); color: var(--text-2); display: grid; place-items: center; padding: 0; }
+.arrows button:hover:not(:disabled) { color: var(--text); border-color: var(--border-strong); }
+.arrows button:disabled { opacity: .3; }
+.arrows svg { width: 16px; height: 16px; }
+
+/* Poster cards */
+.card { display: block; width: var(--poster); min-width: 0; }
+.grid .card { width: auto; }
+.poster { position: relative; aspect-ratio: 2 / 3; border-radius: 10px; overflow: hidden; background: var(--surface-2); transition: transform .15s; }
+.card:active .poster { transform: scale(.96); }
+@media (hover: hover) { .card:hover .poster { transform: translateY(-3px); box-shadow: 0 10px 24px rgba(0,0,0,.45); } .card:hover .ct { color: var(--accent); } }
+.poster img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.tag { position: absolute; left: 6px; top: 6px; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 750; background: rgba(20,19,17,.88); color: var(--text); z-index: 1; }
+.tag.accent { background: var(--accent); color: #1b1a18; }
+.tag.live { background: var(--ok); color: #1b1a18; }
+.al { position: absolute; right: 6px; bottom: 6px; padding: 1px 5px; border-radius: 5px; font-size: 9.5px; font-weight: 800; background: var(--al); color: #fff; z-index: 1; }
+.pbar { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: rgba(0,0,0,.55); z-index: 1; }
+.pbar i { display: block; height: 100%; background: var(--accent); }
+.card .ct { margin-top: 8px; font-size: 13.5px; font-weight: 600; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; transition: color .15s; }
+.card .cm { margin-top: 2px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px 12px; }
+@media (min-width: 560px) { .grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 22px 16px; } }
+@media (min-width: 1400px) { .grid { grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); } }
+.grid > .card { content-visibility: auto; contain-intrinsic-size: auto 280px; }
+
+/* Wide "continue" cards */
+.wide { position: relative; display: block; width: var(--wide); }
+.wide .shot { position: relative; aspect-ratio: 16 / 9; border-radius: 12px; overflow: hidden; background: var(--surface-2); transition: transform .15s; }
+.wide:active .shot { transform: scale(.97); }
+@media (hover: hover) { .wide:hover .shot { transform: translateY(-3px); box-shadow: 0 10px 24px rgba(0,0,0,.45); } }
+.wide .shot img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.wide .shot img.cut { inset: 8px 8px 8px auto; width: auto; height: calc(100% - 16px); aspect-ratio: 2 / 3; border-radius: 8px; box-shadow: 0 8px 20px rgba(0,0,0,.5); }
+.wide .shot:has(> img.cut) { background: radial-gradient(120% 90% at 75% 30%, var(--surface-3), var(--surface) 70%); }
+.wide .shot::after { content: ""; position: absolute; inset: 30% 0 0; background: linear-gradient(transparent, rgba(12,11,10,.94)); }
+.wide .play { position: absolute; left: 12px; right: 12px; bottom: 13px; z-index: 1; display: flex; align-items: center; gap: 10px; }
+.wide .play i { width: 36px; height: 36px; border-radius: 50%; background: rgba(236,232,225,.94); color: #1b1a18; display: grid; place-items: center; flex: none; }
+.wide .play i svg { width: 16px; height: 16px; }
+.wide.wait .play i { background: rgba(236,232,225,.2); color: var(--text); }
+.wide .play div { min-width: 0; }
+.wide .play b { display: block; font-size: 14px; font-weight: 700; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wide .play span { display: block; font-size: 12.5px; color: #d6d0c6; }
+.wide .bar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; z-index: 1; background: rgba(255,255,255,.18); }
+.wide .bar i { display: block; height: 100%; background: var(--accent); }
+.wide .al { top: 8px; bottom: auto; left: 8px; right: auto; }
+.wide .x { position: absolute; right: 6px; top: 6px; z-index: 2; width: 30px; height: 30px; border-radius: 50%; border: 0; background: rgba(20,19,17,.8); color: var(--text-2); display: grid; place-items: center; padding: 0; }
+.wide .x svg { width: 14px; height: 14px; }
+
+/* ---------- home: featured banner ---------- */
+.featured { position: relative; }
+.slides { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; overscroll-behavior-x: contain; }
+.slides::-webkit-scrollbar { display: none; }
+.slide { position: relative; flex: 0 0 100%; scroll-snap-align: center; scroll-snap-stop: always; height: clamp(360px, 54vh, 470px); overflow: hidden; }
+@media (min-width: 860px) { .slide { height: clamp(380px, 54vh, 580px); } }
+.slide > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.slide:has(> img.cut) { background: radial-gradient(120% 90% at 75% 30%, var(--surface-3), var(--surface) 70%); }
+.slide > img.cut { inset: auto; left: 50%; top: calc(var(--head, 56px) + 8px); height: 36%; width: auto; aspect-ratio: 2 / 3; transform: translateX(-50%); border-radius: 12px; box-shadow: 0 18px 44px rgba(0,0,0,.55); z-index: 0; }
+@media (min-width: 860px) { .slide > img.cut { left: auto; right: calc(var(--gr) + 4%); top: 12%; height: 66%; transform: none; border-radius: 16px; } }
+.slide::after { content: ""; position: absolute; inset: 0; background: linear-gradient(rgba(27,26,24,.05) 30%, rgba(27,26,24,.8) 72%, var(--bg)); }
+@media (min-width: 860px) { .slide::after { background: linear-gradient(90deg, rgba(27,26,24,.96) 0, rgba(27,26,24,.7) 32%, rgba(27,26,24,0) 62%), linear-gradient(rgba(27,26,24,0) 62%, var(--bg)); } }
+.slide .body { position: absolute; left: var(--gl); right: var(--gr); bottom: 34px; z-index: 1; max-width: 620px; }
+@media (min-width: 860px) { .slide .body { bottom: 22%; } }
+.slide .kicker { font-size: 12px; font-weight: 800; letter-spacing: .7px; text-transform: uppercase; color: var(--accent); }
+.slide .kicker.isal { color: var(--al); }
+.slide h3 { margin: 6px 0; font-size: 27px; line-height: 1.1; letter-spacing: -.5px; font-weight: 850; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; text-shadow: 0 2px 14px rgba(0,0,0,.45); }
+@media (min-width: 860px) { .slide h3 { font-size: clamp(36px, 3.4vw, 54px); } }
+.slide .meta { color: var(--text-2); font-size: 14px; }
+.slide .blurb { display: none; color: var(--text-2); font-size: 14.5px; margin-top: 10px; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+@media (min-width: 860px) { .slide .blurb { display: -webkit-box; } }
+.slide .acts { display: flex; gap: 10px; margin-top: 18px; }
+.slide .acts .btn { flex: 1; max-width: 210px; }
+@media (min-width: 860px) { .slide .acts .btn { flex: 0 0 auto; min-width: 150px; min-height: 48px; } }
+.dots { position: absolute; left: 0; right: 0; bottom: 12px; display: flex; justify-content: center; gap: 6px; z-index: 2; }
+@media (min-width: 860px) { .dots { justify-content: flex-start; left: var(--gl); bottom: calc(22% - 34px); } }
+.featnav { display: none; }
+@media (hover: hover) and (min-width: 860px) {
+    .featnav { display: flex; gap: 8px; position: absolute; right: var(--gr); bottom: calc(22% - 44px); z-index: 2; }
+    .featnav button { width: 44px; height: 44px; border-radius: 50%; border: 1px solid rgba(236,232,225,.22); background: rgba(20,19,17,.55); color: var(--text); display: grid; place-items: center; padding: 0; transition: background-color .15s, border-color .15s; }
+    .featnav button:hover { background: rgba(20,19,17,.85); border-color: rgba(236,232,225,.45); }
+    .slides { cursor: grab; } .slides.dragging { cursor: grabbing; }
+    .slides.dragging a { pointer-events: none; }
+}
+.dragging { user-select: none; }
+.rail a, .slides a { -webkit-user-drag: none; }
+.dots button { width: 7px; height: 7px; border: 0; padding: 0; border-radius: 7px; background: rgba(236,232,225,.35); transition: width .2s, background-color .2s; }
+.dots button.on { width: 20px; background: var(--accent); }
+
+/* ---------- page switches in the header ---------- */
+#tools { display: none; flex: 0 1 auto; min-width: 0; margin-left: auto; align-items: center; justify-content: flex-end; }
+body.tooled #tools { display: flex; }
+body.searching #tools { display: none; }
+.tool { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+.tool .seg { flex: none; padding: 2px; border-radius: 11px; }
+.tool .seg button { min-height: 32px; padding: 0 12px; font-size: 13px; border-radius: 9px; }
+.fadex { overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; padding-right: 26px;
+    -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 26px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 26px), transparent); }
+.fadex::-webkit-scrollbar { display: none; }
+.ltabs { display: flex; gap: 4px; min-width: 0; flex: 1; }
+.ltabs button { flex: none; display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 12px; border: 0; border-radius: 999px; background: var(--surface); color: var(--text-2); font-size: 13px; font-weight: 650; white-space: nowrap; transition: background-color .15s, color .15s; }
+.ltabs button i { width: 7px; height: 7px; border-radius: 50%; background: var(--c); flex: none; }
+.ltabs button.on { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--c) 55%, transparent); background: color-mix(in srgb, var(--c) 16%, var(--surface)); color: var(--text); }
+.ltabs button span { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ltabs button:hover { background: var(--surface-2); color: var(--text); }
+.ltabs button.on span { color: var(--c); }
+@media (max-width: 859px) { #tools { padding-left: 8px; } body.tooled #searchForm { margin-left: 0; } }
+@media (min-width: 860px) {
+    body.tooled #searchForm { flex: 0 1 300px; min-width: 190px; margin-left: 0; }
+    .ltabs.fadex { margin-right: -12px; }
+}
+@media (min-width: 860px) and (max-width: 1239px) {
+    body.tooled nav#tabs a { width: 38px; padding: 0; gap: 0; justify-content: center; font-size: 0; }
+    body.tooled nav#tabs a svg { width: 19px; height: 19px; }
+}
+#browseGrid, #libGrid { margin-top: 16px; }
+@media (min-width: 860px) { #browseGrid, #libGrid { margin-top: 22px; } }
+
+/* ---------- search / library ---------- */
+.recent { display: flex; flex-wrap: wrap; gap: 8px; }
+.recent button { padding: 8px 14px; border: 0; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: 14px; }
+.pick { display: flex; flex-direction: column; gap: 6px; }
+.pick button { display: flex; align-items: center; gap: 10px; text-align: left; padding: 12px 14px; border: 0; border-radius: 12px; background: var(--surface); }
+.pick button:active, .pick button:hover { background: var(--surface-2); }
+.pick button .n { flex: 1; min-width: 0; font-weight: 550; }
+.pick button .c { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+.pagehead { display: flex; align-items: baseline; gap: 12px; margin: 18px 0 4px; }
+.pagehead h1 { margin: 0; font-size: 26px; letter-spacing: -.5px; font-weight: 800; }
+.pagehead span { color: var(--muted); font-size: 14px; }
+.linkbtn { display: block; margin: 28px auto 8px; padding: 8px 12px; border: 0; background: none; color: var(--muted); font-size: 13px; border-radius: 8px; }
+.linkbtn:hover { color: var(--text); background: var(--surface-2); }
+
+/* ---------- one title ---------- */
+.banner { position: relative; height: calc(200px + var(--top)); overflow: hidden; background: var(--bg); }
+.banner img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; -webkit-mask-image: linear-gradient(#000 55%, transparent 98%); mask-image: linear-gradient(#000 55%, transparent 98%); }
+.banner img.soft { filter: blur(26px) saturate(1.2); transform: scale(1.2); opacity: .55; }
+.banner::after { content: ""; position: absolute; inset: 0 0 -2px; background: linear-gradient(rgba(27,26,24,.35), rgba(27,26,24,.1) 40%, var(--bg) 97%); }
+@media (min-width: 860px) { .banner { height: var(--bh); } :root { --bh: clamp(190px, 25vh, 270px); } .banner::after { background: linear-gradient(rgba(27,26,24,.45), rgba(27,26,24,.05) 35%, var(--bg)); } }
+.showgrid { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas: "info" "chs" "main"; }
+.info { grid-area: info; position: relative; z-index: 1; min-width: 0; }
+.chbox { grid-area: chs; min-width: 0; margin-top: 22px; }
+.mainc { grid-area: main; min-width: 0; }
+.head { display: flex; gap: 14px; align-items: flex-end; margin-top: -84px; }
+.head .cover { width: 104px; flex: none; aspect-ratio: 2 / 3; border-radius: 12px; overflow: hidden; background: var(--surface-2); box-shadow: 0 14px 30px rgba(0,0,0,.5); position: relative; }
+.head .cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.head h1 { margin: 0; font-size: 22px; line-height: 1.16; letter-spacing: -.4px; font-weight: 850; overflow-wrap: anywhere; }
+.head .alt { color: var(--muted); font-size: 13px; margin-top: 3px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
+.actions { display: flex; gap: 10px; align-items: center; margin-top: 16px; flex-wrap: wrap; }
+.actions .btn.primary { flex: 1 1 200px; min-height: 48px; font-size: 15.5px; font-weight: 750; letter-spacing: -.1px; }
+.actions .btn.primary small { font-size: 13.5px; font-weight: 600; opacity: .6; font-variant-numeric: tabular-nums; }
+.desc { margin: 14px 0 0; color: var(--text-2); font-size: 14px; white-space: pre-line; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; cursor: pointer; }
+.desc.open { -webkit-line-clamp: unset; display: block; }
+.genres { margin-top: 10px; font-size: 12.5px; color: var(--muted); }
+.facts { display: none; }
+
+/* Chapters: a header with the count, the source and the order; rows like DoujinVault's tag lists. */
+.chhead { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+.chhead h2 { margin: 0; display: flex; align-items: baseline; gap: 8px; font-size: 18px; font-weight: 750; letter-spacing: -.2px; white-space: nowrap; }
+.chhead h2 small { color: var(--muted); font-weight: 500; font-size: 13px; letter-spacing: 0; }
+.chhead .seg { margin-left: auto; }
+.chhead .seg button { min-height: 32px; padding: 0 12px; font-size: 13px; }
+@media (max-width: 599px) { .chhead .seg { order: 3; flex: 1 1 100%; margin-left: 0; display: flex; } .chhead .seg button { flex: 1; } #chOrder { margin-left: auto; } }
+#chOrder { width: 36px; height: 36px; border-radius: 10px; border: 0; background: var(--surface-2); color: var(--text-2); display: grid; place-items: center; padding: 0; }
+#chOrder:hover { color: var(--text); background: var(--surface-3); }
+#chOrder svg { width: 18px; height: 18px; transition: transform .15s; }
+#chOrder[aria-pressed="true"] svg { transform: scaleY(-1); }
+.ranges { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; margin-bottom: 10px; }
+.ranges::-webkit-scrollbar { display: none; }
+.ranges button { flex: none; padding: 5px 11px; border: 0; border-radius: 999px; background: var(--surface-2); color: var(--text-2); font-size: 12.5px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.ranges button.on { background: var(--accent-soft); color: var(--accent); }
+#chList { display: flex; flex-direction: column; gap: 4px; }
+.chrow { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "n t m"; align-items: center; gap: 2px 14px; padding: 10px 14px; border: 0; border-radius: 11px; background: var(--surface); text-align: left; transition: background-color .12s; }
+.chrow:hover { background: var(--surface-2); }
+.chrow b { grid-area: n; min-width: 58px; font-weight: 750; font-variant-numeric: tabular-nums; }
+.chrow .t { grid-area: t; min-width: 0; color: var(--text-2); font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chrow .m { grid-area: m; color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.chrow.read { background: transparent; box-shadow: inset 0 0 0 1px var(--border); }
+.chrow.read b, .chrow.read .t { color: var(--muted); }
+.chrow.read::after { content: ""; position: absolute; left: 5px; top: 50%; width: 5px; height: 5px; margin-top: -2.5px; border-radius: 50%; background: var(--ok); }
+.chrow.resume { box-shadow: inset 0 0 0 1.5px var(--accent); }
+.chrow.resume b { color: var(--accent); }
+@media (max-width: 599px) {
+    .chrow { grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "n t" "n m"; padding: 9px 12px; }
+    .chrow .m { font-size: 11.5px; }
+}
+.chfoot .note { padding: 10px 0 0; }
+.chfoot .note:empty { display: none; }
+.credit { margin-top: 12px; font-size: 12px; color: var(--muted); }
+.credit a { color: var(--text-2); text-decoration: underline; text-decoration-color: var(--border-strong); }
+
+@media (min-width: 1000px) {
+    .showgrid { --side: clamp(230px, 18vw, 290px); grid-template-columns: var(--side) minmax(0, 1fr); grid-template-areas: "info chs" "info main"; grid-template-rows: auto 1fr; column-gap: clamp(28px, 3vw, 56px); padding: 0 var(--gr) 0 var(--gl); }
+    .showgrid > .pad { padding: 0; }
+    .info { margin-top: calc(var(--head) + 18px - var(--bh)); }
+    .info .sticky { position: sticky; top: calc(var(--head) + 16px); }
+    .chbox { margin-top: 0; }
+    .mainc .card { width: clamp(130px, calc((100vw - 2 * min(3.6vw, 56px) - clamp(230px, 18vw, 290px) - clamp(28px, 3vw, 56px) - 6 * 16px) / 6.4), 190px); }
+    .head { display: block; margin-top: 0; }
+    .head .cover { width: min(100%, 24vh); border-radius: 14px; box-shadow: 0 18px 40px rgba(0,0,0,.55); }
+    .head h1 { font-size: 24px; margin-top: 14px; }
+    .actions .btn.primary, .actions .btn { flex: 1 1 100%; }
+    .desc { -webkit-line-clamp: 4; }
+    .facts { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 18px 0 0; padding-top: 16px; border-top: 1px solid var(--border); font-size: 13px; align-content: start; }
+    .facts dt { color: var(--muted); } .facts dd { margin: 0; color: var(--text-2); }
+}
+@media (min-width: 1000px) and (max-height: 820px) {
+    .head { display: flex; align-items: flex-end; gap: 14px; }
+    .head .cover { width: 84px; border-radius: 10px; }
+    .head h1 { margin-top: 0; font-size: 19px; overflow-wrap: break-word; hyphens: auto; }
+}
+
+/* ---------- reader (DoujinVault's: a bar with the page count, the page filling what is left) ---------- */
+html.reading, html.reading body { overflow: hidden; height: 100%; }
+html.reading header, html.reading nav#tabs { visibility: hidden; }
+.reader { position: fixed; inset: 0; z-index: 60; background: #11100f; --rt: calc(48px + var(--top)); --rb: calc(52px + env(safe-area-inset-bottom)); }
+.reader.bare { --rt: 0px; --rb: 0px; }
+.rbar, .rfoot { position: absolute; left: 0; right: 0; z-index: 3; background: var(--surface); transition: transform .2s ease; }
+.rbar { top: 0; height: calc(48px + var(--top)); padding: var(--top) max(6px, env(safe-area-inset-right)) 0 max(6px, env(safe-area-inset-left)); display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; border-bottom: 1px solid var(--border); }
+.rfoot { bottom: 0; height: calc(52px + env(safe-area-inset-bottom)); padding: 0 max(8px, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(8px, env(safe-area-inset-left)); display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--border); }
+.reader.bare .rbar { transform: translateY(-100%); }
+.reader.bare .rfoot { transform: translateY(100%); }
+.rbar .back { justify-self: start; display: flex; align-items: center; gap: 4px; max-width: 100%; height: 40px; padding: 0 12px 0 6px; border-radius: 10px; color: var(--text-2); font-size: 13.5px; }
+.rbar .back:hover { background: var(--surface-2); color: var(--text); }
+.rbar .back span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rbar .back b { color: var(--text); font-weight: 650; }
+.rpag { display: flex; align-items: center; }
+.rpag.rtl { flex-direction: row-reverse; }
+.rpag.rtl svg { transform: scaleX(-1); }
+.rbtn { width: 40px; height: 40px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 10px; background: none; color: var(--text); }
+.rbtn:hover:not(:disabled) { background: var(--surface-2); }
+.rbtn:disabled { opacity: .25; cursor: default; }
+.rbtn svg { width: 19px; height: 19px; stroke-width: 2.2; }
+.rbtn.on { color: var(--accent); }
+#rCount { height: 40px; min-width: 92px; padding: 0 10px; border: 0; border-radius: 10px; background: none; font-size: 15px; font-variant-numeric: tabular-nums; }
+#rCount:hover { background: var(--surface-2); }
+#rCount b { color: var(--text); } #rCount span { color: var(--muted); padding: 0 5px; }
+.ropts { justify-self: end; display: flex; gap: 2px; }
+@media (max-width: 640px) { .rpag .far { display: none; } .rbar .back .name { display: none; } #rCount { min-width: 76px; } }
+.rfoot .chnav { flex: none; display: flex; align-items: center; gap: 4px; height: 38px; padding: 0 12px; border: 0; border-radius: 11px; background: var(--surface-2); color: var(--text); font-size: 13px; font-weight: 650; white-space: nowrap; }
+.rfoot .chnav:disabled { visibility: hidden; }
+.rfoot .chnav svg { width: 16px; height: 16px; stroke-width: 2.2; }
+#rSlider { flex: 1; min-width: 0; accent-color: var(--accent); height: 28px; }
+#rSlider.rtl { direction: rtl; }
+@media (max-width: 420px) { .rfoot .chnav span { display: none; } .rfoot .chnav { padding: 0 9px; } }
+
+#rPaged { position: absolute; left: 0; right: 0; top: var(--rt); bottom: var(--rb); display: flex; align-items: center; justify-content: center; overflow: auto; overscroll-behavior: contain; user-select: none; cursor: pointer; touch-action: pan-y pinch-zoom; transition: top .2s, bottom .2s; }
+#rPaged img { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; }
+#rPaged.width { align-items: flex-start; }
+#rPaged.width img { width: 100%; max-width: 1100px; max-height: none; margin: 0 auto; }
+#rStrip { position: absolute; inset: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--rt) 0 var(--rb); overflow-anchor: auto; transition: padding .2s; }
+#rStrip img { display: block; width: 100%; max-width: var(--sw, 860px); height: auto; margin: 0 auto; }
+#rStrip.full { --sw: 100%; }
+#rStrip img.ld, #rPaged img.ld { min-height: 70vh; min-width: min(100%, 520px); background: #1a1918; }
+#rStrip img.bad, #rPaged img.bad { min-height: 30vh; min-width: min(100%, 520px); background: #2a1515; }
+.rmsg { position: absolute; inset: var(--rt) 0 var(--rb); display: grid; place-items: center; align-content: center; gap: 14px; padding: 16px; text-align: center; color: var(--text-2); z-index: 1; pointer-events: none; }
+.rmsg.bad { color: var(--bad); }
+.rmsg .btn { pointer-events: auto; }
+.spin { width: 30px; height: 30px; border-radius: 50%; border: 3px solid var(--surface-3); border-top-color: var(--accent); animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+/* the end of a chapter */
+.rend { display: flex; flex-direction: column; align-items: center; gap: 12px; margin: auto; padding: 36px 20px 48px; max-width: 420px; text-align: center; cursor: default; }
+.rend h3 { margin: 0; font-size: 21px; letter-spacing: -.3px; }
+.rend p { margin: 0; color: var(--text-2); font-size: 14px; }
+.rend .al-line { color: var(--al); font-size: 13px; font-weight: 650; }
+.rend .acts { display: flex; flex-direction: column; gap: 10px; width: 100%; margin-top: 8px; }
+.rend .btn { width: 100%; }
+#rStrip .rend { min-height: 60vh; justify-content: center; }
+/* page grid: DoujinVault's thumbnail wall */
+.rsheet { position: absolute; z-index: 5; inset: 0; background: rgba(14,13,12,.97); overflow-y: auto; overscroll-behavior: contain; padding: calc(var(--top) + 12px) var(--gr) 32px var(--gl); }
+.rsheet .shead { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.rsheet .shead h2 { margin: 0; font-size: 18px; font-weight: 750; } .rsheet .shead small { color: var(--muted); font-size: 13px; }
+.rsheet .shead .rbtn { margin-left: auto; }
+.thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(30vw, 150px), 1fr)); gap: 10px 8px; }
+.thumbs button { position: relative; display: block; padding: 0; border: 0; background: none; border-radius: .3em; }
+.thumbs img { display: block; width: 100%; aspect-ratio: 5 / 7; object-fit: cover; object-position: top; border-radius: .3em; background: var(--surface); transition: opacity .12s; }
+.thumbs button:hover img { opacity: .8; }
+.thumbs button span { position: absolute; left: 4px; bottom: 4px; padding: 0 6px; border-radius: 5px; background: rgba(20,19,17,.88); font-size: 11.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.thumbs button.on img { outline: 3px solid var(--accent); outline-offset: 2px; }
+/* settings */
+#rSet { position: absolute; z-index: 6; right: max(8px, env(safe-area-inset-right)); top: calc(var(--top) + 52px); width: min(340px, calc(100vw - 16px)); padding: 16px; border-radius: 16px; background: var(--surface-2); border: 1px solid var(--border-strong); box-shadow: 0 18px 50px rgba(0,0,0,.6); display: grid; gap: 14px; }
+#rSet label { display: grid; gap: 6px; font-size: 12.5px; color: var(--muted); font-weight: 650; text-transform: uppercase; letter-spacing: .5px; }
+#rSet .seg { display: flex; background: var(--surface); }
+#rSet .seg button { flex: 1; min-height: 36px; font-size: 13.5px; text-transform: none; letter-spacing: 0; }
+#rSet .hint { font-size: 12px; color: var(--muted); text-transform: none; letter-spacing: 0; font-weight: 500; }
+
+#toast { position: fixed; left: 50%; bottom: calc(var(--nav) + 14px); transform: translateX(-50%); max-width: calc(100% - 32px); padding: 11px 16px; border-radius: 14px; background: var(--surface-3); box-shadow: 0 10px 30px rgba(0,0,0,.5); z-index: 80; font-size: 14px; }
+html.reading #toast { bottom: calc(64px + env(safe-area-inset-bottom)); }
+@media (min-width: 860px) { #toast { bottom: 24px; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* ---------- TV (tv.js sets html.tv) ---------- */
+html.tv { --tv-ring: #fff; }
+html.tv:root { --gl: 64px; --gr: 64px; --head: 92px; --gap: 22px;
+    --poster: clamp(190px, calc((100vw - 128px - 6 * 22px) / 7.3), 250px);
+    --wide: clamp(340px, calc((100vw - 128px - 3 * 22px) / 3.6), 520px); }
+html.tv body { font-size: 20px; }
+html.tv header { padding-top: 22px; }
+html.tv .brand { font-size: 26px; height: 52px; }
+html.tv nav#tabs a { height: 52px; padding: 0 20px; font-size: 20px; }
+html.tv nav#tabs a svg.i, html.tv .iconbtn svg.i { width: 26px; height: 26px; }
+html.tv .iconbtn { width: 52px; height: 52px; }
+html.tv #q { height: 52px; font-size: 20px; }
+html.tv svg.i { width: 24px; height: 24px; }
+html.tv .sec { margin-top: 44px; }
+html.tv .sec h2 { font-size: 30px; margin-bottom: 16px; }
+html.tv .sec h2 small, html.tv .sec h2 .more { font-size: 18px; }
+html.tv .arrows { display: none !important; }
+html.tv .rail { padding-top: 12px; padding-bottom: 14px; scroll-padding: 0 64px; }
+html.tv .btn { min-height: 58px; padding: 0 28px; font-size: 20px; border-radius: 14px; }
+html.tv .seg button, html.tv .tool .seg button { min-height: 50px; padding: 0 20px; font-size: 19px; }
+html.tv .chip { font-size: 17px; padding: 6px 14px; }
+html.tv .ltabs button { height: 48px; padding: 0 18px; font-size: 18px; } html.tv .ltabs button span { font-size: 16px; }
+html.tv .card:focus-visible, html.tv .wide:focus-visible { outline: none !important; box-shadow: none !important; }
+html.tv .card:focus-visible .poster, html.tv .wide:focus-visible .shot { outline: 5px solid var(--tv-ring); outline-offset: 4px; transform: scale(1.05); box-shadow: 0 16px 36px rgba(0,0,0,.6); }
+html.tv .card:focus-visible .ct { color: var(--accent); }
+html.tv .card .ct { font-size: 19px; margin-top: 12px; }
+html.tv .card .cm { font-size: 16px; }
+html.tv .tag { font-size: 15px; padding: 3px 9px; } html.tv .al { font-size: 13px; }
+html.tv .wide .play b { font-size: 21px; } html.tv .wide .play span { font-size: 17px; }
+html.tv .wide .play i { width: 48px; height: 48px; }
+html.tv .wide .x { width: 44px; height: 44px; }
+html.tv .grid { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 34px 22px; }
+html.tv .grid > .card { contain-intrinsic-size: auto 420px; }
+html.tv .slide .kicker { font-size: 17px; }
+html.tv .slide h3 { font-size: clamp(48px, 3.6vw, 66px); }
+html.tv .slide .meta { font-size: 20px; }
+html.tv .slide .blurb { font-size: 20px; max-width: 760px; }
+html.tv .slide .body { max-width: 820px; bottom: 17%; }
+html.tv .slide .acts .btn { min-height: 62px; min-width: 190px; }
+html.tv .dots { display: none; }
+html.tv .slide { height: clamp(600px, 68vh, 780px); }
+html.tv .recent button { font-size: 19px; padding: 12px 20px; }
+html.tv .pagehead h1 { font-size: 36px; } html.tv .pagehead span { font-size: 19px; }
+html.tv .note { font-size: 18px; }
+html.tv .pick button { padding: 16px 20px; font-size: 20px; } html.tv .pick button .c { font-size: 17px; }
+html.tv .linkbtn { font-size: 18px; padding: 12px 4px; }
+html.tv .showgrid { --side: clamp(300px, 20vw, 380px); }
+html.tv .head h1 { font-size: 34px; }
+html.tv .head .alt { font-size: 18px; }
+html.tv .desc { font-size: 19px; }
+html.tv .facts { font-size: 17px; }
+html.tv .actions .btn.primary { min-height: 62px; font-size: 21px; }
+html.tv .actions .btn.primary small { font-size: 17px; }
+html.tv .chhead h2 { font-size: 26px; } html.tv .chhead h2 small { font-size: 18px; }
+html.tv .genres { font-size: 17px; }
+html.tv .ranges button { font-size: 17px; padding: 8px 16px; }
+html.tv .chrow { padding: 16px 20px; } html.tv .chrow .t { font-size: 18px; } html.tv .chrow .m { font-size: 16px; }
+html.tv .chrow:focus-visible { outline-offset: -2px !important; background: var(--surface-3); }
+html.tv #chOrder { width: 50px; height: 50px; }
+html.tv .reader { --rt: 76px; --rb: 80px; }
+html.tv .rbar { height: 76px; padding: 0 48px; } html.tv .rfoot { height: 80px; padding: 0 48px 8px; }
+html.tv .rbtn { width: 58px; height: 58px; } html.tv .rbtn svg { width: 26px; height: 26px; }
+html.tv #rCount { height: 58px; font-size: 22px; min-width: 130px; }
+html.tv .rbar .back { font-size: 20px; height: 58px; }
+html.tv .rfoot .chnav { height: 56px; font-size: 19px; padding: 0 20px; }
+html.tv .thumbs { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 18px; }
+html.tv .thumbs button span { font-size: 17px; }
+html.tv #rSet { width: 460px; padding: 24px; } html.tv #rSet label { font-size: 16px; } html.tv #rSet .seg button { min-height: 52px; font-size: 18px; }
+html.tv .rend h3 { font-size: 30px; } html.tv .rend p { font-size: 19px; }
+html.tv #toast { font-size: 20px; padding: 16px 24px; bottom: 56px; }
+</style>
+<script src="/tv.js"></script>
+</head>
+<body>
+<header>
+    <a class="brand" href="/" data-nav aria-label="Manga home">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5.6c3-1.2 6-1.1 9 .6v14c-3-1.6-6-1.7-9-.6z" fill="#d97757"/><path d="M21 5.6c-3-1.2-6-1.1-9 .6v14c3-1.6 6-1.7 9-.6z" fill="#ece8e1"/></svg><span>manga</span>
+    </a>
+    <nav id="tabs" aria-label="Sections">
+        <a href="/" data-nav data-tab="home" title="Home"><svg class="i" viewBox="0 0 24 24"><path d="M3.5 11 12 4l8.5 7v9h-5.5v-6h-6v6H3.5z"/></svg>Home</a>
+        <a href="/browse" data-nav data-tab="browse" title="Browse"><svg class="i" viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg>Browse</a>
+        <a href="/library" data-nav data-tab="library" title="My list"><svg class="i" viewBox="0 0 24 24"><path d="M6 4h12v16l-6-4-6 4z"/></svg>My list</a>
+    </nav>
+    <div id="tools">
+        <div class="tool fadex" data-view="browse" hidden>
+            <div class="seg" role="group" aria-label="Order" id="browseSort"></div>
+            <div class="seg" role="group" aria-label="Country" id="browseCountry"></div>
+        </div>
+        <div class="tool" data-view="library" hidden>
+            <div class="ltabs fadex" id="libTabs" role="tablist" aria-label="List"></div>
+        </div>
+    </div>
+    <form id="searchForm" role="search">
+        <svg class="i glass" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>
+        <input id="q" type="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Search manga" aria-label="Search manga">
+        <button class="iconbtn" id="qClear" type="button" aria-label="Clear" hidden><svg class="i" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7 7 17"/></svg></button>
+        <button class="iconbtn" id="searchBtn" type="button" aria-label="Search"><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg></button>
+    </form>
+    <button id="cancelSearch" type="button">Cancel</button>
+</header>
+
+<main>
+    <section id="v-home" class="view" hidden>
+        <div class="featured" id="featured" hidden><div class="slides" id="slides"></div><div class="dots" id="dots"></div>
+            <div class="featnav"><button type="button" id="featPrev" aria-label="Previous"><svg class="i" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button><button type="button" id="featNext" aria-label="Next"><svg class="i" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button></div></div>
+        <div class="sec" id="secContinue" hidden>
+            <h2 class="pad">Continue reading <a class="more" href="/library" data-nav>My list</a><span class="arrows" data-for="continueRail"></span></h2>
+            <div class="rail" id="continueRail"></div>
+        </div>
+        <div class="sec">
+            <h2 class="pad">New chapters <small>MangaDex</small><span class="arrows" data-for="updatesRail"></span></h2>
+            <div class="rail" id="updatesRail"></div>
+        </div>
+        <div class="sec">
+            <h2 class="pad">Trending <a class="more" href="/browse" data-nav>See all</a><span class="arrows" data-for="trendRail"></span></h2>
+            <div class="rail" id="trendRail"></div>
+        </div>
+        <div class="sec">
+            <h2 class="pad">Popular manhwa <a class="more" href="/browse?sort=popular&amp;country=KR" data-nav>See all</a><span class="arrows" data-for="manhwaRail"></span></h2>
+            <div class="rail" id="manhwaRail"></div>
+        </div>
+    </section>
+
+    <section id="v-browse" class="view pad" hidden>
+        <div class="grid" id="browseGrid"></div>
+        <div id="browseMore"></div>
+        <p class="note" id="browseNote"></p>
+    </section>
+
+    <section id="v-search" class="view pad" hidden>
+        <div class="sec" id="recentBox" hidden style="margin-top:16px"><h2>Recent searches</h2><div class="recent" id="recent"></div></div>
+        <div class="pagehead" id="searchHead" hidden><h1 id="searchTitle"></h1><span id="searchCount"></span></div>
+        <div class="grid" id="searchGrid" style="margin-top:14px"></div>
+        <p class="note" id="searchNote"></p>
+    </section>
+
+    <section id="v-library" class="view" hidden>
+        <div class="pad">
+            <div class="grid" id="libGrid"></div>
+            <div id="libMore"></div>
+            <p class="note" id="libNote"></p>
+            <button class="linkbtn" id="clearHistory" type="button" hidden>Clear history on this device</button>
+        </div>
+    </section>
+
+    <section id="v-manga" class="view" hidden>
+        <div class="banner" id="banner"></div>
+        <div class="showgrid">
+            <div class="info pad"><div class="sticky">
+                <div class="head">
+                    <div class="cover" id="heroCover"></div>
+                    <div style="min-width:0;padding-bottom:4px"><h1 id="heroTitle"></h1><div class="alt" id="heroAlt"></div></div>
+                </div>
+                <div class="chips" id="heroChips"></div>
+                <div class="actions" id="actions" hidden>
+                    <a class="btn primary" id="readMain" href="#" data-nav hidden></a>
+                    <a class="btn" id="readLatest" href="#" data-nav hidden></a>
+                </div>
+                <p class="desc" id="heroDesc"></p>
+                <div class="genres" id="heroGenres"></div>
+                <dl class="facts" id="heroFacts"></dl>
+            </div></div>
+            <div class="chbox pad" id="chBox">
+                <div class="chhead">
+                    <h2>Chapters <small id="chCount"></small></h2>
+                    <div class="seg" role="group" aria-label="Source" id="srcPick"></div>
+                    <button type="button" id="chOrder" aria-pressed="false" aria-label="Oldest first" title="Oldest first"><svg class="i" viewBox="0 0 24 24"><path d="M7 4v16M3.5 16.5 7 20l3.5-3.5M13 6h8M13 11h6M13 16h4"/></svg></button>
+                </div>
+                <div class="ranges" id="ranges" hidden></div>
+                <div id="chList"></div>
+                <div class="chfoot"><p class="note" id="chNote"></p></div>
+                <div class="sec" id="pickBox" hidden style="margin-top:14px"><h2 id="pickTitle">Choose the right one</h2><div class="pick" id="pickList"></div></div>
+                <div class="credit" id="credit"></div>
+            </div>
+            <div class="mainc pad inpad">
+                <div class="sec" id="relBox" hidden><h2>Related <span class="arrows" data-for="relRail"></span></h2><div class="rail" id="relRail"></div></div>
+                <div class="sec" id="recBox" hidden><h2>More like this <span class="arrows" data-for="recRail"></span></h2><div class="rail" id="recRail"></div></div>
+            </div>
+        </div>
+    </section>
+</main>
+
+<section id="v-read" class="reader" hidden aria-label="Reader">
+    <div class="rbar" id="rBar">
+        <a class="back" id="rBack" href="/" data-back title="Back to the chapters"><svg class="i" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg><span><span class="name" id="rName"></span> <b id="rCh"></b></span></a>
+        <div class="rpag" id="rPag">
+            <button class="rbtn far" id="rFirst" type="button" aria-label="First page" title="First page"><svg class="i" viewBox="0 0 24 24"><path d="M17 6l-6 6 6 6M7 6v12"/></svg></button>
+            <button class="rbtn" id="rPrev" type="button" aria-label="Previous page" title="Previous page"><svg class="i" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+            <button id="rCount" type="button" title="All pages"><b id="rNow">–</b><span>of</span><b id="rTotal">–</b></button>
+            <button class="rbtn" id="rNext" type="button" aria-label="Next page" title="Next page"><svg class="i" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+            <button class="rbtn far" id="rLast" type="button" aria-label="Last page" title="Last page"><svg class="i" viewBox="0 0 24 24"><path d="M7 6l6 6-6 6M17 6v12"/></svg></button>
+        </div>
+        <div class="ropts">
+            <button class="rbtn" id="rGridBtn" type="button" aria-label="All pages" title="All pages (G)"><svg class="i" viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg></button>
+            <button class="rbtn" id="rSetBtn" type="button" aria-label="Reading settings" title="Reading settings"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg></button>
+        </div>
+    </div>
+    <div id="rPaged" hidden></div>
+    <div id="rStrip" hidden></div>
+    <div class="rmsg" id="rMsg" role="status" hidden></div>
+    <div class="rfoot" id="rFoot">
+        <button class="chnav" id="rChPrev" type="button" aria-label="Previous chapter"><svg class="i" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg><span>Ch.</span><span id="rChPrevN"></span></button>
+        <input id="rSlider" type="range" min="1" max="1" value="1" aria-label="Page">
+        <button class="chnav" id="rChNext" type="button" aria-label="Next chapter"><span>Ch.</span><span id="rChNextN"></span><svg class="i" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+    </div>
+    <div class="rsheet tv-modal" id="rGrid" hidden>
+        <div class="shead"><h2>Pages</h2><small id="rGridInfo"></small><button class="rbtn" type="button" id="rGridClose" data-tv-close aria-label="Close"><svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+        <div class="thumbs" id="rThumbs"></div>
+    </div>
+    <div id="rSet" class="tv-modal" hidden>
+        <label>Reading<div class="seg" id="setMode"><button type="button" data-v="paged">Pages</button><button type="button" data-v="strip">Long strip</button></div></label>
+        <label data-for="paged">Direction<div class="seg" id="setDir"><button type="button" data-v="ltr">Left to right</button><button type="button" data-v="rtl">Right to left</button></div></label>
+        <label data-for="paged">Fit<div class="seg" id="setFit"><button type="button" data-v="screen">Whole page</button><button type="button" data-v="width">Width</button></div></label>
+        <label data-for="strip">Width<div class="seg" id="setWidth"><button type="button" data-v="narrow">Column</button><button type="button" data-v="full">Full</button></div></label>
+        <label data-src="md">Image quality<div class="seg" id="setSaver"><button type="button" data-v="0">Original</button><button type="button" data-v="1">Data saver</button></div></label>
+        <label><span class="hint" id="setHint">Tap the sides or use ← → to turn pages; tap the middle to hide the bars.</span></label>
+        <button class="btn" type="button" id="rSetClose" data-tv-close>Done</button>
+    </div>
+</section>
+<div id="toast" role="status" hidden></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const BOOK_ICON = '<svg class="i" viewBox="0 0 24 24"><path d="M4 5.5c2.7-1 5.3-.9 8 .5v13c-2.7-1.4-5.3-1.5-8-.5zM20 5.5c-2.7-1-5.3-.9-8 .5v13c2.7-1.4 5.3-1.5 8-.5z"/></svg>';
+const CHECK_ICON = '<svg class="i" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
+
+// ---------- kept on this device ----------
+const LIB = 'manga.library', POS = 'manga.pos', PICKS = 'manga.picks', SRC = 'manga.src', RECENT = 'manga.recent', PREFS = 'manga.reader', ORDER = 'manga.order';
+const read = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+let libCache = null;
+const write = (k, v) => { if (k === LIB) libCache = v; try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+const library = () => (libCache ??= read(LIB, {}));
+addEventListener('storage', e => { if (e.key === LIB || e.key === null) libCache = null; });
+// One entry per title read here: where you are (source, chapter, page) and which chapters you finished.
+function remember(id, change) {
+    const all = {...library()}, key = String(id), old = all[key] || {};
+    all[key] = {read: [], ...old, id: Number(id), ...change, updated: Date.now()};
+    if (all[key].read.length > 3000) all[key].read = all[key].read.slice(-3000);
+    write(LIB, Object.fromEntries(Object.entries(all).sort((a, b) => b[1].updated - a[1].updated).slice(0, 150)));
+}
+function forget(key) { const all = {...library()}; delete all[key]; write(LIB, all); }
+// The page you were on in each chapter.
+function savePos(cid, p, total) {
+    const all = read(POS, {});
+    all[cid] = {p, total, at: Date.now()};
+    const keys = Object.keys(all);
+    if (keys.length > 600) keys.sort((a, b) => all[a].at - all[b].at).slice(0, keys.length - 600).forEach(k => delete all[k]);
+    write(POS, all);
+}
+const prefs = () => ({mode: '', rtl: false, fit: 'screen', width: 'narrow', saver: false, ...read(PREFS, {})});
+const setPref = change => write(PREFS, {...read(PREFS, {}), ...change});
+
+const UNREACHABLE = new Set([502, 503, 504, 520, 521, 522, 523, 524, 530]);
+const pause = ms => new Promise(r => setTimeout(r, ms));
+async function api(path, body) {
+    const opts = body === undefined ? {headers: {Accept: 'application/json'}}
+        : {method: 'POST', headers: {Accept: 'application/json', 'Content-Type': 'application/json'}, body: JSON.stringify(body)};
+    let r;
+    for (const wait of body === undefined ? [1000, 2000, 4000, 0] : [0]) {
+        try { r = await fetch(path, opts); } catch (e) { r = null; if (!wait) throw new Error('The site is not reachable right now. Try again in a moment.'); }
+        if (r && !(UNREACHABLE.has(r.status) && r.headers.get('content-type')?.indexOf('json') === -1)) break;
+        if (wait) await pause(wait);
+    }
+    if (!r) throw new Error('The site is restarting. Try again in a moment.');
+    if (r.status === 401 && body === undefined) { location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search); throw new Error('Sign in first'); }
+    let data = {}; try { data = await r.json(); } catch {}
+    if (!r.ok) throw new Error(data.error || 'Something went wrong. Try again.');
+    return data;
+}
+let toastTimer;
+function toast(text) { const b = $('#toast'); b.textContent = text; b.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { b.hidden = true; }, 3400); }
+const FORMAT = {MANGA: 'Manga', ONE_SHOT: 'One-shot', NOVEL: 'Novel'};
+const STATUS = {RELEASING: 'Ongoing', FINISHED: 'Finished', NOT_YET_RELEASED: 'Upcoming', CANCELLED: 'Cancelled', HIATUS: 'On hiatus'};
+const SRC_NAME = {md: 'MangaDex', wc: 'Weeb Central'};
+const kindOf = m => m.format === 'ONE_SHOT' ? 'One-shot' : (m.kind || 'Manga');
+function ago(iso) {
+    const t = Date.parse(iso); if (!t) return '';
+    const s = (Date.now() - t) / 1000;
+    if (s < 3600) return `${Math.max(1, Math.round(s / 60))}m ago`;
+    if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+    if (s < 86400 * 30) return `${Math.round(s / 86400)}d ago`;
+    return new Date(t).toLocaleDateString([], {year: 'numeric', month: 'short', day: 'numeric'});
+}
+const chLabel = c => c.n == null ? (c.title || 'Oneshot') : String(+c.n.toFixed(2));
+// AniList serves covers at three widths: /small/ (~100px), /medium/ (~230px), /large/ (~460px).
+const COVER = /\/cover\/(small|medium|large)\//;
+const coverAt = (u, size) => COVER.test(u || '') ? u.replace(COVER, `/cover/${size}/`) : u;
+const img = (src, cls = '', eager = false) => {
+    if (!src) return '';
+    const big = coverAt(src, 'large'), cover = COVER.test(src), poster = cover && !/\b(soft|cut)\b/.test(cls);
+    const use = poster ? coverAt(src, 'medium') : big;
+    return `<img ${eager ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" src="${esc(use)}"${poster ? ` srcset="${esc(use)} 1x, ${esc(big)} 2x"` : ''}${use !== src ? ` data-orig="${esc(src)}"` : ''} alt=""${cls ? ` class="${cls}"` : ''}>`;
+};
+document.addEventListener('error', e => {
+    const el = e.target;
+    if (el.tagName !== 'IMG' || el.closest('.reader')) return;
+    if (el.hasAttribute('srcset')) { el.removeAttribute('srcset'); return; }
+    if (el.dataset.orig) { const o = el.dataset.orig; delete el.dataset.orig; el.src = o; }
+}, true);
+const backdrop = (banner, cover, eager = false) => banner ? img(banner, '', eager) : cover ? img(cover, 'cut', eager) : '';
+function fill(el, html) { if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; return true; } return false; }
+function blank(el, html = '') { el.innerHTML = html; el.dataset.html = ''; }
+
+function poster(m, o = {}) {
+    const meta = o.meta ?? [kindOf(m), m.year, m.score ? `★ ${m.score / 10}` : ''].filter(Boolean).join(' · ');
+    return `<a class="card ${o.cls || ''}" href="${esc(o.href || '/manga/' + m.id)}" data-nav>
+        <div class="poster">${img(m.coverLarge || m.cover)}${o.tag ? `<span class="tag ${o.tagCls || ''}">${esc(o.tag)}</span>` : ''}${o.al ? '<span class="al">AL</span>' : ''}${o.progress != null ? `<span class="pbar"><i style="width:${Math.round(Math.min(1, o.progress) * 100)}%"></i></span>` : ''}</div>
+        <div class="ct">${esc(m.title)}</div><div class="cm">${esc(meta)}</div></a>`;
+}
+const skeletons = n => Array.from({length: n}, () => '<div class="card"><div class="poster skel"></div></div>').join('');
+
+// ---------- data ----------
+let readingData = null, readingAt = 0, readingLoad = null;
+function loadReading(force = false) {
+    if (!force && readingData && Date.now() - readingAt < 3 * 60_000) return Promise.resolve(readingData);
+    if (!force && readingLoad) return readingLoad;
+    return readingLoad = api('/api/reading' + (force ? '?refresh=1' : '')).catch(() => readingData || {connected: false, entries: []})
+        .then(d => { readingData = d; readingAt = Date.now(); readingLoad = null; return d; });
+}
+let listsData = null, listsAt = 0, listsLoad = null;
+function loadLists(force = false) {
+    if (!force && listsData && Date.now() - listsAt < 3 * 60_000) return Promise.resolve(listsData);
+    if (!force && listsLoad) return listsLoad;
+    return listsLoad = api('/api/lists' + (force ? '?refresh=1' : '')).catch(() => listsData || {connected: false, lists: {}})
+        .then(d => { listsData = d; listsAt = Date.now(); listsLoad = null; return d; });
+}
+const memo = new Map();
+function once(key, ms, make) {
+    const hit = memo.get(key);
+    if (hit && Date.now() - hit.at < ms) return hit.p;
+    const p = make().catch(e => { memo.delete(key); throw e; });
+    memo.set(key, {at: Date.now(), p});
+    return p;
+}
+const loadInfo = id => once('info' + id, 30 * 60_000, () => api('/api/info?id=' + id));
+const loadBrowse = (sort, country, page = 1) => once(`b${sort}${country}${page}`, 20 * 60_000, () => api(`/api/browse?sort=${sort}&country=${country}&page=${page}`));
+function chaptersUrl(id, refresh) {
+    const p = read(PICKS, {})[id] || {}, q = new URLSearchParams({id});
+    if (p.md) q.set('md', p.md); if (p.wc) q.set('wc', p.wc); if (refresh) q.set('refresh', '1');
+    return '/api/chapters?' + q;
+}
+const loadChapters = (id, refresh = false) => refresh ? (memo.delete('ch' + id), once('ch' + id, 5 * 60_000, () => api(chaptersUrl(id, true)))) : once('ch' + id, 5 * 60_000, () => api(chaptersUrl(id)));
+const loadPages = (src, cid, saver, refresh = false) => {
+    const k = `pg${src}${cid}${saver ? 1 : 0}`;
+    if (refresh) memo.delete(k);
+    return once(k, src === 'md' ? 8 * 60_000 : 40 * 60_000, () => api(`/api/pages?src=${src}&cid=${encodeURIComponent(cid)}${saver ? '&saver=1' : ''}${refresh ? '&refresh=1' : ''}`));
+};
+// What AniList says you have read of a title (any list).
+function aniEntry(id) {
+    const r = (readingData?.entries || []).find(e => e.id === id);
+    if (r) return r;
+    for (const items of Object.values(listsData?.lists || {})) { const e = items.find(x => x.id === id); if (e) return e; }
+    return null;
+}
+const sentToAniList = new Set();
+async function tellAniList(id, ch) {
+    if (!Number.isInteger(ch) || ch < 1 || sentToAniList.has(`${id}:${ch}`) || readingData?.connected === false) return null;
+    const had = aniEntry(id);
+    if (had && had.progress >= ch) return {changed: false, progress: had.progress};
+    sentToAniList.add(`${id}:${ch}`);
+    try {
+        const d = await api('/api/read', {id, ch});
+        if (d.changed) {
+            toast(`AniList${d.dry ? ' (dry run)' : ''}: chapter ${ch} read${d.status === 'COMPLETED' ? ' · completed' : ''}`);
+            if (!d.dry) { loadReading(true); listsAt = 0; } else if (had) had.progress = ch;
+        }
+        return d;
+    } catch (e) { sentToAniList.delete(`${id}:${ch}`); toast(e.message || 'AniList could not be updated.'); return null; }
+}
+
+// ---------- Continue reading: this device's places and the AniList Reading list, as one list ----------
+function continueList() {
+    const items = new Map();
+    for (const [key, s] of Object.entries(library())) {
+        if (!s.title || !s.cid) continue;
+        const left = s.total ? s.total - s.p : 0;
+        items.set(key, {key, id: s.id, title: s.title, cover: s.cover, banner: s.banner, ch: s.ch, n: s.n, at: s.updated, local: true, ready: true,
+            label: s.done ? `Ch. ${s.ch} done` : `Ch. ${s.ch}`, line: s.done ? 'Next chapter' : left > 0 ? `Page ${s.p} of ${s.total}` : 'Continue',
+            progress: s.done ? 1 : s.total ? s.p / s.total : 0, href: s.done ? `/manga/${s.id}?go=next` : `/manga/${s.id}/${s.src}/${s.cid}?p=${s.p}`});
+    }
+    for (const e of readingData?.entries || []) {
+        const key = String(e.id), mine = items.get(key), latest = e.latest?.n != null ? Math.floor(Number(e.latest.n)) : null;
+        const behind = latest == null ? null : Math.max(0, latest - e.progress);
+        if (mine && (mine.n ?? 0) >= e.progress) { Object.assign(mine, {ani: e, banner: mine.banner || e.banner}); if (mine.line === 'Next chapter' && behind === 0) { mine.ready = false; mine.line = 'All caught up'; } continue; }
+        items.set(key, {key, id: e.id, title: e.title, cover: e.coverLarge || e.cover, banner: e.banner, at: e.updatedAt * 1000, ani: e, local: false,
+            ready: behind !== 0, label: `Ch. ${e.progress + 1}`, line: behind > 1 ? `${behind} new` : behind === 1 ? 'New chapter' : behind === 0 ? 'All caught up' : 'Up next',
+            progress: e.chapters ? e.progress / e.chapters : null, href: behind === 0 ? `/manga/${e.id}` : `/manga/${e.id}?go=next`});
+    }
+    return [...items.values()].sort((a, b) => (b.ready - a.ready) || b.at - a.at);
+}
+const wideCard = i => `<a class="wide ${i.ready ? '' : 'wait'}" href="${esc(i.href)}" data-nav>
+    <div class="shot">${backdrop(i.banner, i.cover)}${i.ani ? '<span class="al">AL</span>' : ''}
+        <div class="play"><i>${i.ready ? BOOK_ICON : CHECK_ICON}</i><div><b>${esc(i.title)}</b><span>${i.ready ? `${esc(i.label)} · ` : ''}${esc(i.line)}</span></div></div>
+        ${i.progress ? `<div class="bar"><i style="width:${Math.min(100, Math.round(i.progress * 100))}%"></i></div>` : ''}</div>
+    ${i.local ? `<button class="x" type="button" data-drop="${esc(i.key)}" aria-label="Remove ${esc(i.title)}"><svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>` : ''}</a>`;
+
+// ---------- Home ----------
+let homeTrend = null, homeUpdates = null, featTimer = 0;
+function drawHome() {
+    const list = continueList(), ready = list.filter(i => i.ready);
+    const feat = [];
+    for (const i of ready.slice(0, 3)) feat.push({id: i.id, title: i.title, banner: i.banner, cover: i.cover, kicker: i.ani ? 'Continue · AniList' : 'Continue reading', al: Boolean(i.ani), meta: `${i.label} · ${i.line}`, blurb: i.ani?.description, href: i.href, play: i.local && i.line.startsWith('Page') ? `Resume ${i.label}` : `Read ${i.label}`});
+    for (const m of (homeTrend || []).filter(m => m.banner && !feat.some(f => f.id === m.id)).slice(0, Math.max(0, 6 - feat.length)))
+        feat.push({id: m.id, title: m.title, banner: m.banner, cover: m.coverLarge, kicker: `Trending ${kindOf(m).toLowerCase()}`, meta: [STATUS[m.mediaStatus], m.genres?.slice(0, 3).join(', '), m.score ? `★ ${m.score / 10}` : ''].filter(Boolean).join(' · '), blurb: m.description});
+    if (homeTrend || readingData) {
+        $('#featured').hidden = !feat.length;
+        if (fill($('#slides'), feat.map((f, n) => `<div class="slide">${backdrop(f.banner, f.cover, n === 0)}
+            <div class="body"><div class="kicker ${f.al ? 'isal' : ''}">${esc(f.kicker)}</div><h3>${esc(f.title)}</h3><div class="meta">${esc(f.meta)}</div>
+            ${f.blurb ? `<div class="blurb">${esc(f.blurb)}</div>` : ''}
+            <div class="acts">${f.play ? `<a class="btn primary" href="${esc(f.href)}" data-nav${n === 0 ? ' data-tv-autofocus' : ''}>${BOOK_ICON}${esc(f.play)}</a>` : ''}<a class="btn ghost" href="/manga/${f.id}" data-nav${n === 0 && !f.play ? ' data-tv-autofocus' : ''}>${f.play ? 'Details' : 'Open'}</a></div></div></div>`).join(''))) {
+            $('#dots').innerHTML = feat.map((_, n) => `<button type="button" aria-label="Slide ${n + 1}" data-slide="${n}" class="${n === 0 ? 'on' : ''}"></button>`).join('');
+            $('#slides').scrollLeft = 0;
+            autoAdvance();
+        }
+        headerState();
+    }
+    $('#secContinue').hidden = !list.length;
+    fill($('#continueRail'), list.slice(0, 24).map(wideCard).join(''));
+    if (homeUpdates) fill($('#updatesRail'), homeUpdates.length ? homeUpdates.map(m => poster(m, {tag: m.chapter ? `Ch. ${m.chapter}` : '', tagCls: 'accent', meta: `${kindOf(m)} · ${ago(m.at)}`, al: Boolean(aniEntry(m.id))})).join('') : '<p class="note">Nothing new right now.</p>');
+    if (homeTrend) fill($('#trendRail'), homeTrend.slice(0, 24).map(m => poster(m, {al: Boolean(aniEntry(m.id))})).join(''));
+}
+function showHome() {
+    for (const id of ['updatesRail', 'trendRail', 'manhwaRail']) if (!$('#' + id).dataset.html) $('#' + id).innerHTML = skeletons(9);
+    drawHome();
+    loadReading().then(drawHome);
+    loadBrowse('trending', '').then(d => { homeTrend = d.items; drawHome(); }).catch(e => blank($('#trendRail'), `<p class="note bad">${esc(e.message)}</p>`));
+    api('/api/updates').then(d => { homeUpdates = d.items; drawHome(); }).catch(e => blank($('#updatesRail'), `<p class="note bad">${esc(e.message)}</p>`));
+    loadBrowse('popular', 'KR').then(d => fill($('#manhwaRail'), d.items.slice(0, 24).map(m => poster(m, {al: Boolean(aniEntry(m.id))})).join(''))).catch(() => {});
+}
+function autoAdvance() {
+    clearInterval(featTimer);
+    featTimer = setInterval(() => {
+        const s = $('#slides');
+        if (currentView !== 'home' || document.hidden || scrollY > 200 || s.children.length < 2 || $('#featured').contains(document.activeElement)) return;
+        const n = (Math.round(s.scrollLeft / s.clientWidth) + 1) % s.children.length;
+        s.scrollTo({left: n * s.clientWidth, behavior: 'smooth'});
+    }, 8000);
+}
+for (const ev of ['pointerdown', 'touchstart', 'wheel']) $('#slides').addEventListener(ev, () => clearInterval(featTimer), {passive: true});
+function slideBy(by) {
+    const s = $('#slides'), n = s.children.length;
+    if (n < 2) return;
+    clearInterval(featTimer);
+    s.scrollTo({left: ((Math.round(s.scrollLeft / s.clientWidth) + by + n) % n) * s.clientWidth, behavior: 'smooth'});
+}
+$('#featPrev').addEventListener('click', () => slideBy(-1));
+$('#featNext').addEventListener('click', () => slideBy(1));
+$('#dots').addEventListener('click', e => { const b = e.target.closest('[data-slide]'); if (b) { clearInterval(featTimer); $('#slides').scrollTo({left: b.dataset.slide * $('#slides').clientWidth, behavior: 'smooth'}); } });
+let dotRaf = 0;
+$('#slides').addEventListener('scroll', () => {
+    if (dotRaf) return;
+    dotRaf = requestAnimationFrame(() => {
+        dotRaf = 0;
+        const s = $('#slides'), n = Math.round(s.scrollLeft / s.clientWidth);
+        document.querySelectorAll('#dots button').forEach((d, i) => d.classList.toggle('on', i === n));
+    });
+}, {passive: true});
+document.addEventListener('click', e => {
+    const x = e.target.closest('[data-drop]');
+    if (!x) return;
+    e.preventDefault(); e.stopPropagation();
+    forget(x.dataset.drop);
+    if (currentView === 'home') drawHome(); else showLibrary();
+}, true);
+
+// A mouse can grab a row and throw it; fingers keep the browser's own scrolling.
+function dragScroll(el, {snap = false} = {}) {
+    let d = null, glide = 0;
+    el.addEventListener('dragstart', e => e.preventDefault());
+    el.addEventListener('pointerdown', e => {
+        if (e.pointerType !== 'mouse' || e.button !== 0) return;
+        cancelAnimationFrame(glide);
+        d = {x: e.clientX, left: el.scrollLeft, moved: false, id: e.pointerId, lx: e.clientX, lt: performance.now(), v: 0};
+    });
+    el.addEventListener('pointermove', e => {
+        if (!d) return;
+        const dx = e.clientX - d.x;
+        if (!d.moved) {
+            if (Math.abs(dx) < 6) return;
+            d.moved = true; el.classList.add('dragging'); el.setPointerCapture(d.id);
+            if (snap) el.style.scrollSnapType = 'none';
+        }
+        const now = performance.now(), dt = Math.max(1, now - d.lt);
+        d.v = 0.7 * ((d.lx - e.clientX) / dt) + 0.3 * d.v; d.lx = e.clientX; d.lt = now;
+        el.scrollLeft = d.left - dx;
+    });
+    const up = () => {
+        const was = d; d = null;
+        if (!was?.moved) return;
+        setTimeout(() => el.classList.remove('dragging'), 0);
+        if (performance.now() - was.lt > 90) was.v = 0;
+        if (snap) {
+            const w = el.clientWidth, start = Math.round(was.left / w), moved = el.scrollLeft - was.left;
+            const dir = Math.abs(was.v) > 0.3 ? Math.sign(was.v) : Math.abs(moved) > w * 0.15 ? Math.sign(moved) : 0;
+            el.scrollTo({left: Math.max(0, Math.min(el.children.length - 1, start + dir)) * w, behavior: 'smooth'});
+            setTimeout(() => { el.style.scrollSnapType = ''; }, 500);
+            return;
+        }
+        let v = was.v * 16;
+        const step = () => { if (Math.abs(v) < 0.4) return; el.scrollLeft += v; v *= 0.95; glide = requestAnimationFrame(step); };
+        glide = requestAnimationFrame(step);
+    };
+    el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
+    el.addEventListener('wheel', () => cancelAnimationFrame(glide), {passive: true});
+    el.addEventListener('click', e => { if (el.classList.contains('dragging')) { e.preventDefault(); e.stopPropagation(); } }, true);
+}
+dragScroll($('#slides'), {snap: true});
+function railArrows() {
+    const syncs = [];
+    for (const holder of document.querySelectorAll('.arrows[data-for]')) {
+        const rail = document.getElementById(holder.dataset.for);
+        holder.innerHTML = '<button type="button" aria-label="Scroll back"><svg class="i" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button><button type="button" aria-label="Scroll on"><svg class="i" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>';
+        holder.style.marginLeft = holder.previousElementSibling?.classList.contains('more') ? '4px' : 'auto';
+        const [back, on] = holder.children, by = () => Math.max(rail.clientWidth * 0.85, 160);
+        back.onclick = () => rail.scrollBy({left: -by(), behavior: 'smooth'});
+        on.onclick = () => rail.scrollBy({left: by(), behavior: 'smooth'});
+        let raf = 0;
+        const sync = () => {
+            raf = 0;
+            back.disabled = rail.scrollLeft < 4; on.disabled = rail.scrollLeft + rail.clientWidth > rail.scrollWidth - 4;
+            rail.style.setProperty('--fl', back.disabled ? '0px' : '36px'); rail.style.setProperty('--fr', on.disabled ? '0px' : '36px');
+        };
+        rail.addEventListener('scroll', () => { if (!raf) raf = requestAnimationFrame(sync); }, {passive: true});
+        new MutationObserver(sync).observe(rail, {childList: true});
+        syncs.push(sync);
+        dragScroll(rail);
+    }
+    addEventListener('resize', () => syncs.forEach(f => f()), {passive: true});
+}
+
+// ---------- Browse: AniList's trending, popular, top and newest, by country ----------
+const SORTS = [['trending', 'Trending'], ['popular', 'Popular'], ['top', 'Top rated'], ['new', 'New']];
+const COUNTRIES = [['', 'All'], ['JP', 'Manga'], ['KR', 'Manhwa'], ['CN', 'Manhua']];
+let browseState = {key: '', page: 0, more: false, busy: false};
+function browseSel() { const sp = new URLSearchParams(location.search); const s = sp.get('sort'), c = (sp.get('country') || '').toUpperCase(); return {sort: SORTS.some(x => x[0] === s) ? s : 'trending', country: COUNTRIES.some(x => x[0] === c) ? c : ''}; }
+function browseHref(sort, country) { const q = new URLSearchParams(); if (sort !== 'trending') q.set('sort', sort); if (country) q.set('country', country); return '/browse' + (q.size ? '?' + q : ''); }
+function showBrowse() {
+    const {sort, country} = browseSel();
+    fill($('#browseSort'), SORTS.map(([k, n]) => `<button type="button" data-sort="${k}" aria-pressed="${k === sort}">${n}</button>`).join(''));
+    fill($('#browseCountry'), COUNTRIES.map(([k, n]) => `<button type="button" data-country="${k}" aria-pressed="${k === country}">${n}</button>`).join(''));
+    const key = sort + country;
+    if (browseState.key !== key) { browseState = {key, page: 0, more: true, busy: false}; blank($('#browseGrid'), skeletons(18)); $('#browseNote').textContent = ''; moreBrowse(); }
+}
+async function moreBrowse() {
+    const st = browseState, {sort, country} = browseSel();
+    if (st.busy || !st.more || currentView !== 'browse') return;
+    st.busy = true;
+    try {
+        const d = await loadBrowse(sort, country, st.page + 1);
+        if (browseState !== st) return;
+        if (st.page === 0) blank($('#browseGrid'));
+        st.page++; st.more = d.more && st.page < 20;
+        $('#browseGrid').insertAdjacentHTML('beforeend', d.items.map(m => poster(m, {al: Boolean(aniEntry(m.id)), tag: sort === 'new' && m.year ? String(m.year) : ''})).join(''));
+    } catch (e) { if (browseState === st) { if (st.page === 0) blank($('#browseGrid')); $('#browseNote').textContent = e.message; $('#browseNote').className = 'note bad'; } }
+    finally { st.busy = false; }
+    if (browseState === st && st.more && $('#browseMore').getBoundingClientRect().top < innerHeight + 900) moreBrowse();
+}
+new IntersectionObserver(es => { if (es[0].isIntersecting && currentView === 'browse') moreBrowse(); }, {rootMargin: '900px'}).observe($('#browseMore'));
+$('#browseSort').addEventListener('click', e => { const b = e.target.closest('[data-sort]'); if (b) nav(browseHref(b.dataset.sort, browseSel().country), true); });
+$('#browseCountry').addEventListener('click', e => { const b = e.target.closest('[data-country]'); if (b) nav(browseHref(browseSel().sort, b.dataset.country), true); });
+
+// ---------- My list ----------
+const LISTS = [['CURRENT', 'Reading', 'reading'], ['PLANNING', 'Planning', 'planning'], ['COMPLETED', 'Completed', 'completed'], ['PAUSED', 'Paused', 'paused'], ['DROPPED', 'Dropped', 'dropped'], ['HERE', 'This device', 'here']];
+const LIST_COLOR = {CURRENT: '#7fbf8f', PLANNING: '#6b9ce3', COMPLETED: '#9a8ad8', PAUSED: '#d9a657', DROPPED: '#e06c6c', HERE: '#d97757'};
+let libItems = [], libShown = 0, libStatus = 'CURRENT';
+const readLine = e => `Read ${e.progress}${e.chapters ? ' of ' + e.chapters : ''}`;
+function libCard(s, e) {
+    if (s === 'HERE') return poster({id: e.id, title: e.title, cover: e.cover}, {href: e.done ? `/manga/${e.id}?go=next` : `/manga/${e.id}/${e.src}/${e.cid}?p=${e.p}`,
+        tag: `Ch. ${e.ch}`, meta: `${(e.read || []).length} read · ${SRC_NAME[e.src] || ''}`, progress: e.done ? 1 : e.total ? e.p / e.total : null});
+    const prog = e.chapters ? e.progress / e.chapters : null;
+    if (s === 'CURRENT') {
+        const latest = e.latest?.n != null ? Math.floor(Number(e.latest.n)) : null, behind = latest == null ? null : latest - e.progress;
+        return poster(e, {href: behind === 0 ? `/manga/${e.id}` : `/manga/${e.id}?go=next`, tag: behind > 0 ? `${behind} new` : behind === 0 ? 'Caught up' : '', tagCls: behind > 0 ? 'accent' : '', meta: readLine(e), progress: prog});
+    }
+    if (s === 'PLANNING') return poster(e, {tag: STATUS[e.mediaStatus] === 'Upcoming' ? 'Upcoming' : '', meta: [kindOf(e), e.year, e.chapters ? e.chapters + ' ch' : ''].filter(Boolean).join(' · ')});
+    if (s === 'COMPLETED') return poster(e, {tag: e.mine ? `★ ${e.mine}` : '', meta: [kindOf(e), e.chapters ? e.chapters + ' ch' : ''].filter(Boolean).join(' · ')});
+    return poster(e, {href: `/manga/${e.id}?go=next`, meta: readLine(e), progress: prog});
+}
+async function showLibrary() {
+    const grid = $('#libGrid'), want = (new URLSearchParams(location.search).get('s') || 'reading').toLowerCase();
+    if (!listsData) { blank($('#libTabs')); blank(grid, skeletons(14)); grid.dataset.key = ''; }
+    const d = await loadLists();
+    if (currentView !== 'library') return;
+    const here = Object.values(library()).filter(x => x.title && x.cid).sort((a, b) => b.updated - a.updated);
+    const count = k => k === 'HERE' ? here.length : (d.lists?.[k] || []).length;
+    const tabs = LISTS.filter(([k]) => k === 'CURRENT' || k === 'HERE' || (d.connected && count(k)));
+    libStatus = (tabs.find(t => t[2] === want) || tabs[0])[0];
+    if (fill($('#libTabs'), tabs.map(([k, name, slug]) => `<button type="button" role="tab" data-s="${slug}" aria-selected="${k === libStatus}" class="${k === libStatus ? 'on' : ''}" style="--c:${LIST_COLOR[k]}"><i></i>${name}<span>${count(k)}</span></button>`).join(''))) {
+        const t = $('#libTabs'), on = t.querySelector('.on'); if (on) t.scrollLeft += on.getBoundingClientRect().left - t.getBoundingClientRect().left - 8;
+    }
+    let items = libStatus === 'HERE' ? here : [...(d.lists[libStatus] || [])];
+    if (libStatus === 'CURRENT') {
+        const behind = e => e.latest?.n != null ? Math.floor(Number(e.latest.n)) - e.progress : -1;
+        items.sort((a, b) => ((behind(b) > 0) - (behind(a) > 0)) || b.updatedAt - a.updatedAt);
+    }
+    const key = `${libStatus}:${items.length}:${listsAt}:${here.length && here[0].updated}`;
+    if (grid.dataset.key !== key) { grid.dataset.key = key; libItems = items; libShown = 0; blank(grid); moreLib(); }
+    $('#libNote').textContent = libStatus !== 'HERE' && !d.connected ? 'AniList is not connected in NewsMap.'
+        : items.length ? '' : libStatus === 'HERE' ? 'Nothing read on this device yet.' : 'This list is empty.';
+    $('#clearHistory').hidden = libStatus !== 'HERE' || !here.length;
+}
+function moreLib() {
+    const next = libItems.slice(libShown, libShown + 96);
+    if (!next.length) return;
+    $('#libGrid').insertAdjacentHTML('beforeend', next.map(e => libCard(libStatus, e)).join(''));
+    libShown += next.length;
+    requestAnimationFrame(() => { if (currentView === 'library' && libShown < libItems.length && $('#libMore').getBoundingClientRect().top < innerHeight + 900) moreLib(); });
+}
+new IntersectionObserver(es => { if (es[0].isIntersecting && currentView === 'library') moreLib(); }, {rootMargin: '900px'}).observe($('#libMore'));
+$('#libTabs').addEventListener('click', e => { const b = e.target.closest('[data-s]'); if (b) nav('/library' + (b.dataset.s === 'reading' ? '' : '?s=' + b.dataset.s), true); });
+$('#clearHistory').addEventListener('click', () => { if (confirm('Clear what you read on this device? Your AniList lists are not touched.')) { write(LIB, {}); write(POS, {}); showLibrary(); } });
+
+// ---------- Search ----------
+let searchRun = 0, typing;
+const q = $('#q');
+$('#searchBtn').addEventListener('click', () => { document.body.classList.add('searching'); q.focus(); if (currentView !== 'search') nav('/search'); });
+$('#cancelSearch').addEventListener('click', () => { q.value = ''; q.blur(); if (history.state?.n > 0) history.back(); else nav('/'); });
+$('#searchForm').addEventListener('submit', e => { e.preventDefault(); q.blur(); const v = q.value.trim(); if (v) nav('/search?q=' + encodeURIComponent(v), currentView === 'search'); });
+q.addEventListener('input', () => {
+    clearTimeout(typing);
+    $('#qClear').hidden = !q.value;
+    const v = q.value.trim();
+    typing = setTimeout(() => nav(v.length >= 2 ? '/search?q=' + encodeURIComponent(v) : '/search', currentView === 'search'), 350);
+});
+$('#qClear').addEventListener('click', () => { q.value = ''; $('#qClear').hidden = true; q.focus(); nav('/search', currentView === 'search'); });
+function rememberSearch(v) { write(RECENT, [v, ...read(RECENT, []).filter(x => x.toLowerCase() !== v.toLowerCase())].slice(0, 10)); }
+$('#recent').addEventListener('click', e => { const b = e.target.closest('[data-q]'); if (b) { q.value = b.dataset.q; nav('/search?q=' + encodeURIComponent(b.dataset.q), true); } });
+async function showSearch(text) {
+    const run = ++searchRun, grid = $('#searchGrid'), note = $('#searchNote');
+    if (document.activeElement !== q) q.value = text;
+    $('#qClear').hidden = !q.value;
+    note.className = 'note'; note.textContent = '';
+    $('#searchHead').hidden = !text;
+    if (text.length < 2) {
+        blank(grid);
+        const r = read(RECENT, []);
+        $('#recentBox').hidden = !r.length;
+        $('#recent').innerHTML = r.map(x => `<button type="button" data-q="${esc(x)}">${esc(x)}</button>`).join('');
+        if (!r.length) note.textContent = 'Search for a manga, manhwa or manhua.';
+        return;
+    }
+    $('#recentBox').hidden = true;
+    $('#searchTitle').textContent = `“${text}”`; $('#searchCount').textContent = '';
+    if (!grid.dataset.html) grid.innerHTML = skeletons(12);
+    try {
+        const d = await api('/api/find?q=' + encodeURIComponent(text));
+        if (run !== searchRun) return;
+        $('#searchCount').textContent = d.results.length ? `${d.results.length} result${d.results.length === 1 ? '' : 's'}` : '';
+        fill(grid, d.results.map(m => poster(m, {meta: [kindOf(m), m.year, m.chapters ? m.chapters + ' ch' : STATUS[m.mediaStatus]].filter(Boolean).join(' · '), al: Boolean(aniEntry(m.id))})).join(''));
+        note.textContent = d.results.length ? '' : `Nothing on AniList for “${text}”.`;
+        if (d.results.length) rememberSearch(text);
+    } catch (e) { if (run === searchRun) { blank(grid); note.textContent = e.message; note.className = 'note bad'; } }
+}
+
+// ---------- one title ----------
+let M = null;
+$('#heroDesc').addEventListener('click', e => e.currentTarget.classList.toggle('open'));
+const readSet = (id) => {
+    const set = new Set(library()[id]?.read || []), ani = aniEntry(id);
+    return {has: c => set.has(chLabel(c)) || (ani && c.n != null && c.n >= 1 && Math.floor(c.n) <= ani.progress)};
+};
+function drawHero() {
+    const m = M.info || {}, saved = library()[M.id] || {}, name = m.title || saved.title || '';
+    document.title = `${name || 'Manga'} · Manga`;
+    $('#heroTitle').textContent = name;
+    $('#heroAlt').textContent = m.romaji && m.romaji !== name ? m.romaji : (m.native || '');
+    const cover = m.coverLarge || saved.cover;
+    fill($('#heroCover'), img(cover, '', true));
+    fill($('#banner'), m.banner ? img(m.banner, '', true) : cover ? img(cover, 'soft', true) : '');
+    if (!M.info) return;
+    const ani = aniEntry(M.id), chips = [];
+    if (m.mediaStatus) chips.push(`<span class="chip ${m.mediaStatus === 'RELEASING' ? 'accent' : ''}">${esc(STATUS[m.mediaStatus] || m.mediaStatus)}</span>`);
+    if (m.score) chips.push(`<span class="chip ok">★ ${m.score / 10}</span>`);
+    chips.push(`<span class="chip">${esc(kindOf(m))}</span>`);
+    if (m.chapters) chips.push(`<span class="chip">${m.chapters} ch</span>`);
+    if (ani) chips.push(`<span class="chip al">AniList · ${ani.progress}${m.chapters ? '/' + m.chapters : ''}</span>`);
+    $('#heroChips').innerHTML = chips.join('');
+    $('#heroDesc').textContent = m.description || '';
+    $('#heroDesc').hidden = !m.description;
+    $('#heroGenres').textContent = (m.genres || []).join(' · ');
+    const facts = [...(m.authors || []).map(a => [a.role || 'Author', a.name]), ['Started', m.year], ['Volumes', m.volumes], ['Native', m.native]].filter(([, v]) => v);
+    $('#heroFacts').innerHTML = facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
+    $('#heroFacts').hidden = !facts.length;
+    const rel = m.related || [], rec = m.recommended || [];
+    $('#relBox').hidden = !rel.length; $('#recBox').hidden = !rec.length;
+    fill($('#relRail'), rel.map(r => poster(r, {tag: r.kind, meta: [kindOf(r), r.year].filter(Boolean).join(' · ')})).join(''));
+    fill($('#recRail'), rec.map(r => poster(r, {al: Boolean(aniEntry(r.id))})).join(''));
+}
+const chaptersOf = src => M?.data?.sources?.[src]?.chapters || [];
+// Where to pick up: a chapter left mid-way here, else the one after AniList's progress (or the last finished here).
+function nextChapter(src = M.src) {
+    const list = chaptersOf(src), saved = library()[M.id] || {}, ani = aniEntry(M.id);
+    if (!list.length) return null;
+    if (saved.src === src && !saved.done) { const c = list.find(x => x.id === saved.cid); if (c) return {c, resume: saved.p > 1 ? saved.p : 0}; }
+    const base = Math.max(ani?.progress || 0, saved.done && saved.n != null ? saved.n : 0, ...(saved.read || []).map(Number).filter(Number.isFinite));
+    if (base <= 0) return {c: list.find(x => x.n != null) || list[0], resume: 0, first: true};
+    const c = list.find(x => x.n != null && x.n > base && Math.floor(x.n) > Math.floor(base)) || list.find(x => x.n != null && x.n > base);
+    return c ? {c, resume: 0} : null;
+}
+const readHref = (c, p) => `/manga/${M.id}/${M.src}/${c.id}${p ? '?p=' + p : ''}`;
+function drawActions() {
+    const list = chaptersOf(M.src), main = $('#readMain'), latest = $('#readLatest');
+    if (!list.length) { $('#actions').hidden = true; return; }
+    const nx = nextChapter(), last = [...list].reverse().find(c => c.n != null) || list[list.length - 1];
+    if (nx) {
+        main.innerHTML = `${BOOK_ICON}<span>${nx.resume ? 'Continue' : nx.first ? 'Start reading' : 'Read'}</span><small>Ch. ${esc(chLabel(nx.c))}${nx.resume ? ` · p. ${nx.resume}` : ''}</small>`;
+        main.href = readHref(nx.c, nx.resume); main.hidden = false;
+    } else {
+        main.innerHTML = `${CHECK_ICON}<span>All caught up</span><small>Ch. ${esc(chLabel(last))}</small>`; main.href = readHref(last); main.hidden = false;
+    }
+    latest.hidden = !nx || nx.c === last;
+    latest.textContent = `Latest · Ch. ${chLabel(last)}`; latest.href = readHref(last);
+    $('#actions').hidden = false;
+}
+function drawSources() {
+    const s = M.data?.sources || {};
+    fill($('#srcPick'), ['md', 'wc'].map(k => {
+        const n = (s[k]?.chapters || []).length, can = n || (s[k]?.candidates || []).length;
+        return `<button type="button" data-src="${k}" aria-pressed="${k === M.src}"${can ? '' : ' disabled'} title="${esc(SRC_NAME[k])}">${k === 'md' ? 'MangaDex' : 'Weeb Central'}<small>${n || ''}</small></button>`;
+    }).join(''));
+}
+function drawChapters() {
+    const src = M.data?.sources?.[M.src] || {}, all = src.chapters || [], done = readSet(M.id), saved = library()[M.id] || {};
+    const desc = read(ORDER, 'desc') === 'desc';
+    $('#chOrder').setAttribute('aria-pressed', String(!desc)); $('#chOrder').title = $('#chOrder').ariaLabel = desc ? 'Oldest first' : 'Newest first';
+    const list = desc ? [...all].reverse() : all, PAGE = 100, pages = list.length > 150 ? Math.ceil(list.length / PAGE) : 1;
+    if (M.page == null || M.page >= pages) {
+        const nx = nextChapter(), i = nx ? list.indexOf(nx.c) : -1;
+        M.page = i >= 0 ? Math.floor(i / PAGE) : 0;
+    }
+    $('#ranges').hidden = pages < 2;
+    fill($('#ranges'), pages < 2 ? '' : Array.from({length: pages}, (_, k) => { const a = list[k * PAGE], b = list[Math.min(list.length, (k + 1) * PAGE) - 1]; return `<button type="button" data-page="${k}" class="${k === M.page ? 'on' : ''}">${esc(chLabel(a))}–${esc(chLabel(b))}</button>`; }).join(''));
+    const shown = pages < 2 ? list : list.slice(M.page * PAGE, (M.page + 1) * PAGE);
+    fill($('#chList'), shown.map(c => {
+        const resume = saved.src === M.src && saved.cid === c.id && !saved.done, isRead = done.has(c);
+        const meta = [c.group, c.pages ? `${c.pages} p` : '', ago(c.date)].filter(Boolean).join(' · ');
+        return `<a class="chrow${resume ? ' resume' : isRead ? ' read' : ''}" href="${esc(readHref(c, resume ? saved.p : 0))}" data-nav><b>${c.n == null ? '' : 'Ch. '}${esc(chLabel(c))}</b><span class="t">${esc(c.title || (resume ? `Page ${saved.p} of ${saved.total}` : ''))}</span><span class="m">${esc(meta)}</span></a>`;
+    }).join(''));
+    const ani = aniEntry(M.id);
+    $('#chCount').textContent = all.length ? `${all.length}${ani ? ` · read ${ani.progress}` : ''}` : '';
+    // A source that found no exact match: let the right title be picked from what it found.
+    const cands = src.candidates || [];
+    $('#pickBox').hidden = all.length > 0 || !cands.length;
+    $('#pickTitle').textContent = `Not matched on ${SRC_NAME[M.src]}: choose the right one`;
+    fill($('#pickList'), cands.map(c => `<button type="button" data-pick="${esc(c.id)}"><span class="n">${esc(c.title || c.id)}</span><span class="c">${esc([c.year, c.last ? 'last ch. ' + c.last : '', c.al ? 'AniList ' + c.al : ''].filter(Boolean).join(' · '))}</span></button>`).join(''));
+    const note = $('#chNote');
+    note.className = src.error ? 'note bad' : 'note';
+    note.textContent = src.error || (all.length ? '' : src.match ? `${SRC_NAME[M.src]} has no English chapters of this title to read here.` : cands.length ? '' : `${SRC_NAME[M.src]} does not have this title.`);
+    const other = M.src === 'md' ? 'wc' : 'md', otherN = chaptersOf(other).length;
+    if (!all.length && otherN) note.textContent += ` ${SRC_NAME[other]} has ${otherN}.`;
+    $('#credit').innerHTML = src.match ? `Chapters from <a href="${M.src === 'md' ? `https://mangadex.org/title/${esc(src.match.id)}` : `https://weebcentral.com/series/${esc(src.match.id)}`}" target="_blank" rel="noreferrer noopener">${SRC_NAME[M.src]}</a>${M.src === 'md' ? ' and its scanlation groups' : ''}.` : '';
+    drawActions();
+}
+$('#ranges').addEventListener('click', e => { const b = e.target.closest('[data-page]'); if (b) { M.page = Number(b.dataset.page); drawChapters(); } });
+$('#chOrder').addEventListener('click', () => { write(ORDER, read(ORDER, 'desc') === 'desc' ? 'asc' : 'desc'); M.page = null; drawChapters(); });
+$('#srcPick').addEventListener('click', e => {
+    const b = e.target.closest('[data-src]');
+    if (!b || !M || b.dataset.src === M.src) return;
+    M.src = b.dataset.src; M.page = null;
+    const s = read(SRC, {}); s[M.id] = M.src; write(SRC, s);
+    drawSources(); drawChapters();
+});
+$('#pickList').addEventListener('click', async e => {
+    const b = e.target.closest('[data-pick]');
+    if (!b || !M) return;
+    const p = read(PICKS, {}); p[M.id] = {...(p[M.id] || {}), [M.src]: b.dataset.pick}; write(PICKS, p);
+    $('#chNote').textContent = 'Loading chapters…'; $('#chNote').className = 'note';
+    await loadMangaChapters(M, true);
+});
+async function loadMangaChapters(show, refresh = false) {
+    try {
+        const d = await loadChapters(show.id, refresh);
+        if (M !== show) return;
+        show.data = d;
+        const chosen = read(SRC, {})[show.id];
+        show.src = chosen && (d.sources[chosen]?.chapters?.length || !d.sources[d.prefer]?.chapters?.length) ? chosen : d.prefer;
+        show.page = null;
+        drawSources(); drawChapters();
+        if (show.go === 'next') {
+            show.go = null;
+            const nx = nextChapter();
+            if (nx) nav(readHref(nx.c, nx.resume), true);
+        }
+    } catch (e) {
+        if (M !== show) return;
+        $('#chNote').textContent = e.message; $('#chNote').className = 'note bad';
+    }
+}
+async function openManga(id, go) {
+    if (M?.id === id) { M.go = go; if (M.data) { drawChapters(); drawHero(); if (go === 'next') loadMangaChapters(M); } return; }
+    const show = M = {id, info: null, data: null, src: 'md', page: null, go};
+    for (const el of ['chList', 'heroCover', 'banner', 'relRail', 'recRail', 'srcPick', 'ranges', 'pickList']) blank($('#' + el));
+    $('#relBox').hidden = $('#recBox').hidden = $('#pickBox').hidden = $('#ranges').hidden = $('#actions').hidden = true;
+    $('#heroChips').innerHTML = ''; $('#heroDesc').textContent = ''; $('#heroGenres').textContent = ''; $('#heroFacts').innerHTML = ''; $('#chCount').textContent = ''; $('#credit').innerHTML = '';
+    $('#chList').innerHTML = '<div class="skel" style="height:44px"></div>'.repeat(6);
+    $('#chNote').textContent = 'Finding chapters on MangaDex and Weeb Central…'; $('#chNote').className = 'note';
+    drawHero();
+    loadInfo(id).then(async m => { await Promise.all([loadReading(), loadLists()]); if (M !== show) return; show.info = m; drawHero(); if (show.data) drawChapters(); })
+        .catch(e => { if (M === show) { $('#heroTitle').textContent = e.message; } });
+    loadMangaChapters(show);
+}
+
+// ---------- reader ----------
+const R = {on: false};
+const rd = {paged: $('#rPaged'), strip: $('#rStrip'), msg: $('#rMsg'), slider: $('#rSlider')};
+function rMessage(text, {bad = false, busy = false, action = null} = {}) {
+    rd.msg.className = 'rmsg' + (bad ? ' bad' : '');
+    rd.msg.innerHTML = (busy ? '<div class="spin"></div>' : '') + `<div>${esc(text)}</div>` + (action ? `<button class="btn" type="button" id="rRetry">${esc(action)}</button>` : '');
+    rd.msg.hidden = !text;
+}
+rd.msg.addEventListener('click', e => { if (e.target.id === 'rRetry') { const r = {...R}; R.cid = null; openReader(r.al, r.src, r.cid, r.page + 1); } });
+const readerMode = () => { const p = prefs(), saved = library()[R.al]; return saved?.mode || p.mode || (['KR', 'CN', 'TW'].includes(R.info?.country) ? 'strip' : 'paged'); };
+async function openReader(al, src, cid, page) {
+    document.documentElement.classList.add('reading');
+    $('#v-read').hidden = false;
+    if (R.on && R.cid === cid && R.src === src) { if (page) showPage(page - 1); return; }
+    Object.assign(R, {on: true, al, src, cid, pages: null, thumbs: null, page: 0, finished: false, fail: {}, via: {}, run: (R.run || 0) + 1, list: [], idx: -1, ch: null, info: null, ani: null, fromManga: R.fromManga ?? false});
+    const run = R.run;
+    closeSheets();
+    rd.paged.hidden = rd.strip.hidden = true; blank(rd.paged); blank(rd.strip);
+    $('#rBack').href = `/manga/${al}`;
+    $('#rName').textContent = library()[al]?.title || ''; $('#rCh').textContent = ''; $('#rNow').textContent = '–'; $('#rTotal').textContent = '–';
+    $('#v-read').classList.remove('bare');
+    rMessage('Loading chapter…', {busy: true});
+    const [info, data] = await Promise.all([loadInfo(al).catch(() => null), loadChapters(al).catch(() => null), loadReading()]);
+    if (run !== R.run) return;
+    R.info = info; R.list = data?.sources?.[src]?.chapters || []; R.idx = R.list.findIndex(c => c.id === cid); R.ch = R.list[R.idx] || null;
+    $('#rName').textContent = info?.title || library()[al]?.title || '';
+    $('#rCh').textContent = R.ch ? (R.ch.n == null ? chLabel(R.ch) : `Ch. ${chLabel(R.ch)}`) : '';
+    document.title = `${R.ch ? 'Ch. ' + chLabel(R.ch) + ' · ' : ''}${info?.title || 'Manga'} · Manga`;
+    const prev = R.list[R.idx - 1], next = R.list[R.idx + 1];
+    $('#rChPrev').disabled = !prev; $('#rChNext').disabled = !next;
+    $('#rChPrevN').textContent = prev ? chLabel(prev) : ''; $('#rChNextN').textContent = next ? chLabel(next) : '';
+    try {
+        const p = await loadPages(src, cid, prefs().saver);
+        if (run !== R.run) return;
+        R.pages = p.pages; R.thumbs = p.thumbs; R.expires = p.expires;
+    } catch (e) { if (run === R.run) rMessage(e.message, {bad: true, action: 'Try again'}); return; }
+    if (!R.pages.length) { rMessage('This chapter has no pages.', {bad: true}); return; }
+    rMessage('');
+    const pos = read(POS, {})[cid];
+    R.page = Math.max(0, Math.min(R.pages.length - 1, (page || (pos && pos.p < (pos.total || 1e9) ? pos.p : 1)) - 1));
+    rd.slider.max = R.pages.length; $('#rTotal').textContent = R.pages.length;
+    remember(al, {title: info?.title || library()[al]?.title || '', cover: info?.coverLarge || info?.cover || library()[al]?.cover || '', banner: info?.banner || '', src, cid, ch: R.ch ? chLabel(R.ch) : '?', n: R.ch?.n ?? null, p: R.page + 1, total: R.pages.length, done: false});
+    layout();
+}
+function closeReader() {
+    if (!R.on) return;
+    R.on = false; R.run = (R.run || 0) + 1; R.cid = null;
+    closeSheets();
+    blank(rd.paged); blank(rd.strip); rMessage('');
+    $('#v-read').hidden = true;
+    document.documentElement.classList.remove('reading');
+}
+// Each page tries the source first, then the copy through this site; a MangaDex server that went away gets a fresh one.
+const srcFor = i => R.via[i] ? '/img?u=' + encodeURIComponent(R.pages[i]) : R.pages[i];
+async function pageFailed(el, i) {
+    const run = R.run, tries = (R.fail[i] = (R.fail[i] || 0) + 1);
+    if (tries === 1) { R.via[i] = true; el.src = srcFor(i); return; }
+    if (tries === 2 && R.src === 'md') {
+        try {
+            const p = await loadPages(R.src, R.cid, prefs().saver, true);
+            if (run !== R.run) return;
+            R.pages = p.pages; R.thumbs = p.thumbs; R.via[i] = false; el.src = srcFor(i); return;
+        } catch {}
+    }
+    el.classList.remove('ld'); el.classList.add('bad'); el.alt = `Page ${i + 1} could not be loaded. Tap to retry.`;
+}
+function wireImg(el, i) {
+    el.addEventListener('load', () => el.classList.remove('ld', 'bad'));
+    el.addEventListener('error', () => { if (el.getAttribute('src')) pageFailed(el, i); });
+}
+const preloaded = new Set();
+function preload(i) {
+    if (!R.pages || i < 0 || i >= R.pages.length || preloaded.has(R.pages[i])) return;
+    preloaded.add(R.pages[i]);
+    const im = new Image(); im.decoding = 'async'; im.referrerPolicy = 'no-referrer'; im.src = srcFor(i);
+}
+function layout() {
+    const mode = readerMode(), p = prefs();
+    $('#rPag').classList.toggle('rtl', mode === 'paged' && p.rtl);
+    rd.slider.classList.toggle('rtl', mode === 'paged' && p.rtl);
+    if (mode === 'paged') {
+        rd.strip.hidden = true; blank(rd.strip);
+        rd.paged.hidden = false; rd.paged.classList.toggle('width', p.fit === 'width');
+        showPage(R.page);
+    } else {
+        rd.paged.hidden = true; blank(rd.paged);
+        rd.strip.hidden = false; rd.strip.classList.toggle('full', p.width === 'full');
+        buildStrip();
+    }
+}
+function endCard() {
+    const next = R.list[R.idx + 1], ani = R.ani;
+    const line = ani?.changed ? `AniList${ani.dry ? ' (dry run)' : ''}: chapter ${ani.progress} read${ani.status === 'COMPLETED' ? ' · completed' : ''}` : ani && ani.progress != null ? `AniList is at chapter ${ani.progress}` : '';
+    return `<div class="rend" id="rEnd"><h3>${R.ch ? `Chapter ${esc(chLabel(R.ch))} done` : 'End of chapter'}</h3>
+        <p>${esc(R.info?.title || '')}</p>${line ? `<div class="al-line">${esc(line)}</div>` : ''}
+        <div class="acts">${next ? `<a class="btn primary" href="${esc(`/manga/${R.al}/${R.src}/${next.id}`)}" data-nav data-replace data-tv-autofocus>${BOOK_ICON}Next · Ch. ${esc(chLabel(next))}</a>` : '<p>That is the latest chapter here.</p>'}
+        <a class="btn" href="/manga/${R.al}" data-back>Chapters</a></div></div>`;
+}
+// Paged: one page filling the space between the bars.
+function showPage(i, from) {
+    if (!R.pages) return;
+    const total = R.pages.length;
+    i = Math.max(0, Math.min(total, i));
+    if (readerMode() === 'strip') { scrollToPage(Math.min(i, total - 1)); return; }
+    R.page = i;
+    if (i === total) {
+        rd.paged.innerHTML = endCard();
+        finished();
+    } else {
+        const el = Object.assign(document.createElement('img'), {alt: `Page ${i + 1}`, decoding: 'async', referrerPolicy: 'no-referrer', className: 'ld'});
+        wireImg(el, i); el.src = srcFor(i);
+        rd.paged.replaceChildren(el);
+        rd.paged.scrollTop = 0;
+        for (let k = 1; k <= 3; k++) preload(i + k);
+        preload(i - 1);
+        if (i === total - 1) finished();
+    }
+    pageChanged();
+}
+function pageChanged() {
+    const total = R.pages.length, shown = Math.min(R.page + 1, total);
+    $('#rNow').textContent = R.page >= total ? total : shown;
+    rd.slider.value = shown;
+    const atStart = R.page <= 0, atEnd = R.page >= total;
+    $('#rFirst').disabled = $('#rPrev').disabled = atStart && !R.list[R.idx - 1];
+    $('#rLast').disabled = atEnd; $('#rNext').disabled = atEnd && !R.list[R.idx + 1];
+    savePos(R.cid, Math.min(R.page + 1, total), total);
+    if (!R.finished) remember(R.al, {src: R.src, cid: R.cid, ch: R.ch ? chLabel(R.ch) : '?', n: R.ch?.n ?? null, p: shown, total, done: false});
+    const u = new URL(location.href);
+    u.searchParams.set('p', shown);
+    history.replaceState(history.state, '', u.pathname + u.search);
+    if (R.page >= total - 2) prefetchNext();
+}
+function step(by) {
+    if (!R.pages) return;
+    if (readerMode() === 'strip') { rd.strip.scrollBy({top: by * rd.strip.clientHeight * 0.85, behavior: 'smooth'}); return; }
+    const n = R.page + by;
+    if (n < 0) { const prev = R.list[R.idx - 1]; if (prev) nav(`/manga/${R.al}/${R.src}/${prev.id}?p=9999`, true); return; }
+    if (n > R.pages.length) { const next = R.list[R.idx + 1]; if (next) nav(`/manga/${R.al}/${R.src}/${next.id}?p=1`, true); return; }
+    showPage(n);
+}
+// Reaching the last page finishes a chapter: noted here, and AniList moves up to it.
+async function finished() {
+    if (R.finished) return;
+    R.finished = true;
+    const run = R.run, label = R.ch ? chLabel(R.ch) : null, saved = library()[R.al] || {};
+    remember(R.al, {src: R.src, cid: R.cid, ch: label || '?', n: R.ch?.n ?? null, p: R.pages.length, total: R.pages.length, done: true, read: label ? [...new Set([...(saved.read || []), label])] : saved.read || []});
+    prefetchNext();
+    const n = R.ch?.n;
+    if (n == null || n < 1) return;
+    const res = await tellAniList(R.al, Math.floor(n));
+    if (run !== R.run || !res) return;
+    R.ani = res;
+    const end = document.getElementById('rEnd');
+    if (end) end.outerHTML = endCard();
+}
+let prefetched = null;
+function prefetchNext() {
+    const next = R.list[R.idx + 1];
+    if (!next || prefetched === next.id) return;
+    prefetched = next.id;
+    loadPages(R.src, next.id, prefs().saver).then(p => { const im = new Image(); im.referrerPolicy = 'no-referrer'; im.src = p.pages[0]; }).catch(() => {});
+}
+// Long strip: every page in one column; pages load as they come near.
+let stripObs = null, stripRaf = 0, lastY = 0;
+function buildStrip() {
+    stripObs?.disconnect();
+    const total = R.pages.length;
+    rd.strip.innerHTML = R.pages.map((_, i) => `<img class="ld" alt="Page ${i + 1}" data-i="${i}" decoding="async" referrerpolicy="no-referrer">`).join('') + endCard();
+    const imgs = rd.strip.querySelectorAll('img[data-i]');
+    stripObs = new IntersectionObserver(es => {
+        for (const e of es) if (e.isIntersecting && !e.target.getAttribute('src')) { const i = Number(e.target.dataset.i); e.target.src = srcFor(i); stripObs.unobserve(e.target); }
+    }, {root: rd.strip, rootMargin: '250% 0px'});
+    imgs.forEach((el, i) => { wireImg(el, i); stripObs.observe(el); });
+    requestAnimationFrame(() => scrollToPage(R.page, true));
+    pageChanged();
+}
+function scrollToPage(i, instant) {
+    const el = rd.strip.querySelector(`img[data-i="${i}"]`);
+    if (!el) return;
+    for (let k = Math.max(0, i - 1); k <= Math.min(R.pages.length - 1, i + 2); k++) { const x = rd.strip.querySelector(`img[data-i="${k}"]`); if (!x.getAttribute('src')) x.src = srcFor(k); }
+    rd.strip.scrollTo({top: el.offsetTop - parseFloat(getComputedStyle(rd.strip).paddingTop), behavior: instant ? 'auto' : 'smooth'});
+}
+rd.strip.addEventListener('scroll', () => {
+    if (stripRaf) return;
+    stripRaf = requestAnimationFrame(() => {
+        stripRaf = 0;
+        if (!R.pages) return;
+        const y = rd.strip.scrollTop, line = rd.strip.clientHeight * 0.4;
+        // the bars slide away while scrolling down, and come back when scrolling up
+        if (Math.abs(y - lastY) > 24) { $('#v-read').classList.toggle('bare', y > lastY && y > 80 && !sheetOpen()); lastY = y; }
+        const imgs = rd.strip.querySelectorAll('img[data-i]');
+        let lo = 0, hi = imgs.length - 1, at = 0;
+        while (lo <= hi) { const mid = (lo + hi) >> 1; if (imgs[mid].getBoundingClientRect().top <= line) { at = mid; lo = mid + 1; } else hi = mid - 1; }
+        const end = document.getElementById('rEnd');
+        const atEnd = end && end.getBoundingClientRect().top < rd.strip.clientHeight;
+        if (atEnd) finished();
+        if (at !== R.page) { R.page = at; pageChanged(); }
+    });
+}, {passive: true});
+// Paged: tap the sides to turn, the middle to hide the bars; swipe on a phone.
+let swipe = null, swallowClick = false;
+rd.paged.addEventListener('pointerdown', e => { if (e.pointerType !== 'mouse') swipe = {x: e.clientX, y: e.clientY, t: performance.now()}; });
+rd.paged.addEventListener('pointerup', e => {
+    if (!swipe) return;
+    const dx = e.clientX - swipe.x, dy = e.clientY - swipe.y, quick = performance.now() - swipe.t < 700;
+    swipe = null;
+    if (quick && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5 && !(visualViewport && visualViewport.scale > 1.05)) {
+        swallowClick = true; setTimeout(() => { swallowClick = false; }, 400);
+        step((dx < 0) !== prefs().rtl ? 1 : -1);
+    }
+});
+rd.paged.addEventListener('click', e => {
+    if (swallowClick || e.target.closest('.rend')) return;
+    const bad = e.target.closest('img.bad');
+    if (bad) { const i = R.page; R.fail[i] = 0; R.via[i] = false; bad.classList.remove('bad'); bad.classList.add('ld'); bad.src = srcFor(i) + (srcFor(i).includes('?') ? '&' : '?') + 'r=' + Date.now(); return; }
+    if (sheetOpen()) { closeSheets(); return; }
+    const r = rd.paged.getBoundingClientRect(), x = (e.clientX - r.left) / r.width, rtl = prefs().rtl;
+    if (x < 0.3) step(rtl ? 1 : -1);
+    else if (x > 0.7) step(rtl ? -1 : 1);
+    else $('#v-read').classList.toggle('bare');
+});
+rd.strip.addEventListener('click', e => {
+    if (e.target.closest('.rend')) return;
+    const bad = e.target.closest('img.bad');
+    if (bad) { const i = Number(bad.dataset.i); R.fail[i] = 0; R.via[i] = false; bad.classList.replace('bad', 'ld'); bad.src = srcFor(i); return; }
+    if (sheetOpen()) { closeSheets(); return; }
+    $('#v-read').classList.toggle('bare');
+});
+$('#rPrev').addEventListener('click', () => step(-1));
+$('#rNext').addEventListener('click', () => step(1));
+$('#rFirst').addEventListener('click', () => showPage(0));
+$('#rLast').addEventListener('click', () => showPage(R.pages ? R.pages.length - 1 : 0));
+$('#rChPrev').addEventListener('click', () => { const c = R.list[R.idx - 1]; if (c) nav(`/manga/${R.al}/${R.src}/${c.id}`, true); });
+$('#rChNext').addEventListener('click', () => { const c = R.list[R.idx + 1]; if (c) nav(`/manga/${R.al}/${R.src}/${c.id}`, true); });
+rd.slider.addEventListener('input', () => showPage(Number(rd.slider.value) - 1));
+// The page grid (DoujinVault's thumbnail wall) and the settings
+const sheetOpen = () => !$('#rGrid').hidden || !$('#rSet').hidden;
+function closeSheets() { $('#rGrid').hidden = true; $('#rSet').hidden = true; $('#rSetBtn').classList.remove('on'); }
+function openGrid() {
+    if (!R.pages) return;
+    closeSheets();
+    $('#rGridInfo').textContent = `${R.ch ? 'Ch. ' + chLabel(R.ch) + ' · ' : ''}${R.pages.length} pages`;
+    $('#rThumbs').innerHTML = R.thumbs.map((u, i) => `<button type="button" data-i="${i}" class="${i === Math.min(R.page, R.pages.length - 1) ? 'on' : ''}" aria-label="Page ${i + 1}"><img loading="lazy" decoding="async" referrerpolicy="no-referrer" alt="" src="${esc(u)}"><span>${i + 1}</span></button>`).join('');
+    $('#rGrid').hidden = false;
+    const on = $('#rThumbs .on');
+    if (on) { on.scrollIntoView({block: 'center'}); if (window.TV?.on) on.focus(); }
+}
+$('#rThumbs').addEventListener('error', e => { const im = e.target; if (im.tagName === 'IMG' && !im.dataset.r) { im.dataset.r = 1; im.src = '/img?u=' + encodeURIComponent(im.src); } }, true);
+$('#rCount').addEventListener('click', openGrid);
+$('#rGridBtn').addEventListener('click', openGrid);
+$('#rGridClose').addEventListener('click', closeSheets);
+$('#rThumbs').addEventListener('click', e => { const b = e.target.closest('[data-i]'); if (b) { closeSheets(); showPage(Number(b.dataset.i)); } });
+function drawSettings() {
+    const p = prefs(), mode = readerMode();
+    const mark = (id, v) => document.querySelectorAll(`#${id} button`).forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === String(v))));
+    mark('setMode', mode); mark('setDir', p.rtl ? 'rtl' : 'ltr'); mark('setFit', p.fit); mark('setWidth', p.width); mark('setSaver', p.saver ? 1 : 0);
+    document.querySelectorAll('#rSet [data-for]').forEach(l => { l.hidden = l.dataset.for !== mode; });
+    document.querySelectorAll('#rSet [data-src]').forEach(l => { l.hidden = l.dataset.src !== R.src; });
+    $('#setHint').textContent = mode === 'paged' ? `Tap the sides or use ${p.rtl ? '→ ←' : '← →'} to turn pages; tap the middle to hide the bars.` : 'Scroll, or use Space / ↓. Tap to show or hide the bars.';
+}
+$('#rSetBtn').addEventListener('click', () => { const open = $('#rSet').hidden; closeSheets(); if (open) { drawSettings(); $('#rSet').hidden = false; $('#rSetBtn').classList.add('on'); if (window.TV?.on) $('#rSet button[aria-pressed="true"]')?.focus(); } });
+$('#rSetClose').addEventListener('click', closeSheets);
+$('#rSet').addEventListener('click', e => {
+    const b = e.target.closest('.seg button');
+    if (!b) return;
+    const id = b.parentElement.id, v = b.dataset.v;
+    if (id === 'setMode') { remember(R.al, {mode: v}); setPref({mode: v}); }
+    if (id === 'setDir') setPref({rtl: v === 'rtl'});
+    if (id === 'setFit') setPref({fit: v});
+    if (id === 'setWidth') setPref({width: v});
+    if (id === 'setSaver') {
+        setPref({saver: v === '1'});
+        const keep = R.page + 1, r = {...R}; R.cid = null; drawSettings(); openReader(r.al, r.src, r.cid, keep); return;
+    }
+    drawSettings(); layout();
+});
+// Keys: ← → turn pages (the other way round right to left), Space / PageDown on, [ ] chapters, G the page grid.
+document.addEventListener('keydown', e => {
+    if (!R.on || e.ctrlKey || e.altKey || e.metaKey || e.target.matches('input[type=search], input[type=text], textarea')) return;
+    const a = document.activeElement, inChrome = a && a !== document.body && a.closest('.rbar, .rfoot, #rSet, #rGrid');
+    if (e.key === 'Escape') { e.preventDefault(); if (sheetOpen()) closeSheets(); else leaveReader(); return; }
+    if (sheetOpen()) return;
+    const strip = readerMode() === 'strip', rtl = prefs().rtl && !strip;
+    const turn = by => { e.preventDefault(); step(by); };
+    if (!inChrome && (e.key === 'ArrowRight' || e.key === 'd')) return turn(rtl ? -1 : 1);
+    if (!inChrome && (e.key === 'ArrowLeft' || e.key === 'a')) return turn(rtl ? 1 : -1);
+    if (e.key === ' ' || e.key === 'PageDown') return turn(e.shiftKey ? -1 : 1);
+    if (e.key === 'PageUp') return turn(-1);
+    if (strip && !inChrome && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        if (e.key === 'ArrowUp' && rd.strip.scrollTop < 4) return;   // let a TV remote reach the bar
+        e.preventDefault(); rd.strip.scrollBy({top: (e.key === 'ArrowDown' ? 1 : -1) * 160, behavior: 'smooth'}); return;
+    }
+    if (e.key === 'Home') { e.preventDefault(); showPage(0); }
+    else if (e.key === 'End') { e.preventDefault(); showPage(R.pages ? R.pages.length - 1 : 0); }
+    else if (e.key === ']') { e.preventDefault(); $('#rChNext').click(); }
+    else if (e.key === '[') { e.preventDefault(); $('#rChPrev').click(); }
+    else if (e.key === 'g') { e.preventDefault(); openGrid(); }
+});
+addEventListener('tv-back', e => { if (!R.on) return; e.preventDefault(); if (sheetOpen()) closeSheets(); else leaveReader(); });
+// Back to the title: the page underneath when the reader was opened from it, otherwise a fresh visit.
+function leaveReader() { if (R.fromManga && history.state?.n > 0) history.back(); else nav(`/manga/${R.al}`, true); }
+document.addEventListener('click', e => { const a = e.target.closest('[data-back]'); if (!a || e.button !== 0 || e.metaKey || e.ctrlKey) return; e.preventDefault(); leaveReader(); });
+
+// ---------- header: see-through over a banner ----------
+let currentView = 'home', headRaf = 0;
+function headerState() {
+    headRaf = 0;
+    const flush = (currentView === 'home' && !$('#featured').hidden) || currentView === 'manga';
+    document.body.classList.toggle('flush', flush);
+    document.body.classList.toggle('over', flush && scrollY < (currentView === 'manga' ? 150 : 60));
+}
+addEventListener('scroll', () => { if (!headRaf) headRaf = requestAnimationFrame(headerState); }, {passive: true});
+
+// ---------- addresses ----------
+// /  /browse?sort=&country=  /library?s=  /search?q=  /manga/<AniList id>?go=next  /manga/<id>/<md|wc>/<chapter>?p=3
+history.scrollRestoration = 'manual';
+function nav(path, replace = false) {
+    if (path === location.pathname + location.search) { if (!replace) window.scrollTo({top: 0, behavior: 'smooth'}); return; }
+    if (replace) history.replaceState({...history.state, y: 0}, '', path);
+    else { history.replaceState({...history.state, y: scrollY}, ''); history.pushState({y: 0, n: (history.state?.n || 0) + 1}, '', path); }
+    render();
+}
+document.addEventListener('click', e => {
+    const a = e.target.closest('a[data-nav]');
+    if (!a || e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+    e.preventDefault(); nav(a.getAttribute('href'), a.hasAttribute('data-replace'));
+});
+const VIEW_TITLE = {browse: 'Browse', search: 'Search', library: 'My list'};
+function render() {
+    const u = new URL(location.href), p = u.pathname.replace(/\/+$/, '') || '/', sp = u.searchParams;
+    const m = p.match(/^\/manga\/(\d+)(?:\/(md|wc)\/([\w-]+))?$/);
+    const view = m ? (m[2] ? 'read' : 'manga') : {'/browse': 'browse', '/search': 'search', '/library': 'library'}[p] || 'home';
+    if (view === 'read') {
+        // the title page stays underneath, so Back from the reader lands on it at once
+        if (currentView !== 'read') R.fromManga = currentView === 'manga' && M?.id === Number(m[1]);
+        if (currentView !== 'manga' && currentView !== 'read') { for (const v of ['home', 'browse', 'search', 'library']) $('#v-' + v).hidden = true; $('#v-manga').hidden = false; openManga(Number(m[1])); }
+        currentView = 'read';
+        openReader(Number(m[1]), m[2], m[3], Number(sp.get('p')) || 0);
+        return;
+    }
+    const fromReader = currentView === 'read';
+    closeReader();
+    currentView = view;
+    for (const v of ['home', 'browse', 'search', 'library', 'manga']) $('#v-' + v).hidden = v !== view;
+    for (const a of document.querySelectorAll('#tabs a')) a.classList.toggle('on', a.dataset.tab === view);
+    document.body.classList.toggle('searching', view === 'search');
+    document.body.classList.toggle('tooled', ['browse', 'library'].includes(view));
+    for (const t of document.querySelectorAll('.tool')) t.hidden = t.dataset.view !== view;
+    if (view !== 'search' && document.activeElement !== q) { q.value = ''; $('#qClear').hidden = true; }
+    if (view !== 'manga') M = null;
+    if (view !== 'manga') document.title = VIEW_TITLE[view] ? `${VIEW_TITLE[view]} · Manga` : 'Manga';
+    if (view === 'home') showHome();
+    else if (view === 'browse') showBrowse();
+    else if (view === 'library') showLibrary();
+    else if (view === 'search') showSearch((sp.get('q') || '').trim());
+    else { openManga(Number(m[1]), sp.get('go')); if (fromReader && M?.data) { drawChapters(); drawHero(); } }
+    const y = fromReader ? null : history.state?.y || 0;
+    if (y != null) { window.scrollTo({top: y}); if (y) requestAnimationFrame(() => requestAnimationFrame(() => window.scrollTo({top: y}))); }
+    headerState();
+    tvRefocus();
+}
+if (window.TV) TV.noAutoFocus = true;
+function tvRefocus() {
+    if (!window.TV?.on) return;
+    let tries = 0;
+    const settle = () => {
+        if (currentView === 'read') return;
+        const a = document.activeElement, view = $('#v-' + currentView);
+        if (a && a !== document.body && !a.closest('[hidden]') && a.getClientRects().length && (view.contains(a) || (tries && a.closest('header')))) return;
+        const usable = el => el.getClientRects().length && !el.closest('[hidden]') && !el.disabled;
+        let first = null;
+        for (const sel of ['[data-tv-autofocus]', '#readMain', '.wide', '.card', '.chrow', '.pick button'])
+            if ((first = [...view.querySelectorAll(sel)].find(usable))) break;
+        if (first && currentView === 'manga' && !first.matches('#readMain') && tries < 16) first = null;
+        if (first && currentView === 'home' && !first.matches('[data-tv-autofocus]') && tries < 12) first = null;
+        if (first) { first.focus({preventScroll: true}); return; }
+        if (tries > 40) { TV.focusFirst(); return; }
+        tries++; setTimeout(settle, 250);
+    };
+    setTimeout(settle, 150);
+}
+addEventListener('popstate', render);
+railArrows();
+dragScroll($('#libTabs'));
+if (!history.state) history.replaceState({y: 0, n: 0}, '');
+render();
+</script>
+</body>
+</html>
