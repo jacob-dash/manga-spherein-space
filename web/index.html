@@ -352,9 +352,9 @@ body.searching #tools { display: none; }
 /* ---------- reader (DoujinVault's: a bar with the page count, the page filling what is left) ---------- */
 html.reading, html.reading body { overflow: hidden; height: 100%; }
 html.reading header, html.reading nav#tabs { visibility: hidden; }
-.reader { position: fixed; inset: 0; z-index: 60; background: #11100f; --rt: calc(48px + var(--top)); --rb: calc(52px + env(safe-area-inset-bottom)); }
+.reader { position: fixed; inset: 0; z-index: 60; background: var(--bg); --rt: calc(48px + var(--top)); --rb: calc(52px + env(safe-area-inset-bottom)); }
 .reader.bare { --rt: 0px; --rb: 0px; }
-.rbar, .rfoot { position: absolute; left: 0; right: 0; z-index: 3; background: var(--surface); transition: transform .2s ease; }
+.rbar, .rfoot { position: absolute; left: 0; right: 0; z-index: 3; background: var(--bg); transition: transform .2s ease; }
 .rbar { top: 0; height: calc(48px + var(--top)); padding: var(--top) max(6px, env(safe-area-inset-right)) 0 max(6px, env(safe-area-inset-left)); display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; border-bottom: 1px solid var(--border); }
 .rfoot { bottom: 0; height: calc(52px + env(safe-area-inset-bottom)); padding: 0 max(8px, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(8px, env(safe-area-inset-left)); display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--border); }
 .reader.bare .rbar { transform: translateY(-100%); }
@@ -373,13 +373,20 @@ html.reading header, html.reading nav#tabs { visibility: hidden; }
 .rbtn.on { color: var(--accent); }
 #rCount { height: 40px; min-width: 92px; padding: 0 10px; border: 0; border-radius: 10px; background: none; font-size: 15px; font-variant-numeric: tabular-nums; }
 #rCount:hover { background: var(--surface-2); }
-#rCount b { color: var(--text); } #rCount span { color: var(--muted); padding: 0 5px; }
+#rCount b { color: var(--text); } #rCount #rNow { color: var(--accent); } #rCount span { color: var(--muted); padding: 0 5px; }
 .ropts { justify-self: end; display: flex; gap: 2px; }
 @media (max-width: 640px) { .rpag .far { display: none; } .rbar .back .name { display: none; } #rCount { min-width: 76px; } }
-.rfoot .chnav { flex: none; display: flex; align-items: center; gap: 4px; height: 38px; padding: 0 12px; border: 0; border-radius: 11px; background: var(--surface-2); color: var(--text); font-size: 13px; font-weight: 650; white-space: nowrap; }
+.rfoot .chnav { flex: none; display: flex; align-items: center; gap: 4px; height: 38px; padding: 0 12px; border: 0; border-radius: 11px; background: var(--accent-soft); color: var(--accent); transition: background-color .15s; font-size: 13px; font-weight: 650; white-space: nowrap; }
 .rfoot .chnav:disabled { visibility: hidden; }
 .rfoot .chnav svg { width: 16px; height: 16px; stroke-width: 2.2; }
-#rSlider { flex: 1; min-width: 0; accent-color: var(--accent); height: 28px; }
+#rSlider { flex: 1; min-width: 0; height: 28px; margin: 0; background: none; -webkit-appearance: none; appearance: none; cursor: pointer; --p: 0%; }
+#rSlider::-webkit-slider-runnable-track { height: 5px; border-radius: 99px; background: linear-gradient(to right, var(--accent) var(--p), var(--surface-3) var(--p)); }
+#rSlider.rtl::-webkit-slider-runnable-track { background: linear-gradient(to left, var(--accent) var(--p), var(--surface-3) var(--p)); }
+#rSlider::-webkit-slider-thumb { -webkit-appearance: none; width: 16px; height: 16px; margin-top: -5.5px; border-radius: 50%; background: var(--accent); border: 3px solid var(--bg); box-shadow: 0 0 0 1px var(--accent); }
+#rSlider::-moz-range-track { height: 5px; border-radius: 99px; background: var(--surface-3); }
+#rSlider::-moz-range-progress { height: 5px; border-radius: 99px; background: var(--accent); }
+#rSlider::-moz-range-thumb { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); border: 3px solid var(--bg); box-shadow: 0 0 0 1px var(--accent); }
+.rfoot .chnav:hover { background: color-mix(in srgb, var(--accent) 26%, transparent); }
 #rSlider.rtl { direction: rtl; }
 @media (max-width: 420px) { .rfoot .chnav span { display: none; } .rfoot .chnav { padding: 0 9px; } }
 
@@ -390,8 +397,8 @@ html.reading header, html.reading nav#tabs { visibility: hidden; }
 #rStrip { position: absolute; inset: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--rt) 0 var(--rb); overflow-anchor: auto; transition: padding .2s; }
 #rStrip img { display: block; width: 100%; max-width: var(--sw, 860px); height: auto; margin: 0 auto; }
 #rStrip.full { --sw: 100%; }
-#rStrip img.ld, #rPaged img.ld { min-height: 70vh; min-width: min(100%, 520px); background: #1a1918; }
-#rStrip img.bad, #rPaged img.bad { min-height: 30vh; min-width: min(100%, 520px); background: #2a1515; }
+#rStrip img.ld, #rPaged img.ld { min-height: 70vh; min-width: min(100%, 520px); background: var(--surface); }
+#rStrip img.bad, #rPaged img.bad { min-height: 30vh; min-width: min(100%, 520px); background: color-mix(in srgb, var(--bad) 14%, var(--surface)); }
 .rmsg { position: absolute; inset: var(--rt) 0 var(--rb); display: grid; place-items: center; align-content: center; gap: 14px; padding: 16px; text-align: center; color: var(--text-2); z-index: 1; pointer-events: none; }
 .rmsg.bad { color: var(--bad); }
 .rmsg .btn { pointer-events: auto; }
@@ -406,7 +413,7 @@ html.reading header, html.reading nav#tabs { visibility: hidden; }
 .rend .btn { width: 100%; }
 #rStrip .rend { min-height: 60vh; justify-content: center; }
 /* page grid: DoujinVault's thumbnail wall */
-.rsheet { position: absolute; z-index: 5; inset: 0; background: rgba(14,13,12,.97); overflow-y: auto; overscroll-behavior: contain; padding: calc(var(--top) + 12px) var(--gr) 32px var(--gl); }
+.rsheet { position: absolute; z-index: 5; inset: 0; background: rgba(27,26,24,.97); overflow-y: auto; overscroll-behavior: contain; padding: calc(var(--top) + 12px) var(--gr) 32px var(--gl); }
 .rsheet .shead { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
 .rsheet .shead h2 { margin: 0; font-size: 18px; font-weight: 750; } .rsheet .shead small { color: var(--muted); font-size: 13px; }
 .rsheet .shead .rbtn { margin-left: auto; }
@@ -1354,6 +1361,7 @@ function pageChanged() {
     const total = R.pages.length, shown = Math.min(R.page + 1, total);
     $('#rNow').textContent = R.page >= total ? total : shown;
     rd.slider.value = shown;
+    rd.slider.style.setProperty('--p', (R.pages.length > 1 ? (shown - 1) / (R.pages.length - 1) * 100 : 100) + '%');
     const atStart = R.page <= 0, atEnd = R.page >= total;
     $('#rFirst').disabled = $('#rPrev').disabled = atStart && !R.list[R.idx - 1];
     $('#rLast').disabled = atEnd; $('#rNext').disabled = atEnd && !R.list[R.idx + 1];
