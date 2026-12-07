@@ -31,6 +31,7 @@ import base64
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -68,15 +69,52 @@ def _console(stream):
         return False
 
 
+class _RotatingLog:
+    """server.log, moved aside to server.log.1 whenever it passes 2 MB (at start and while running)."""
+    LIMIT = 2_000_000
+
+    def __init__(self, path):
+        self.path, self.lock = path, threading.RLock()
+        try:
+            if path.stat().st_size > self.LIMIT:
+                path.replace(path.with_suffix(".log.1"))
+        except OSError:
+            pass
+        self.f = open(path, "a", buffering=1, encoding="utf-8")
+
+    def write(self, text):
+        with self.lock:
+            n = self.f.write(text)
+            if "\n" in text:
+                try:
+                    if os.fstat(self.f.fileno()).st_size > self.LIMIT:
+                        self.f.close()   # Windows cannot rename a file that is open
+                        try:
+                            self.path.replace(self.path.with_suffix(".log.1"))
+                        except OSError:
+                            pass
+                        self.f = open(self.path, "a", buffering=1, encoding="utf-8")
+                except (OSError, ValueError):
+                    pass
+            return n
+
+    def flush(self):
+        with self.lock:
+            self.f.flush()
+
+    def isatty(self):
+        return False
+
+    def fileno(self):
+        return self.f.fileno()
+
+    def __getattr__(self, name):
+        return getattr(self.f, name)
+
+
 # No console (pythonw, or started detached with output thrown away): keep a log, moved aside past 2 MB.
 if not (_console(sys.stdout) and _console(sys.stderr)):
-    _log = STATE / "server.log"
-    try:
-        if _log.stat().st_size > 2_000_000:
-            _log.replace(_log.with_suffix(".log.1"))
-    except OSError:
-        pass
-    sys.stdout = sys.stderr = open(_log, "a", buffering=1, encoding="utf-8")
+    sys.stdout = sys.stderr = _RotatingLog(STATE / "server.log")
 
 sys.path.insert(0, str(ROOT))
 from sphere_auth import identity as sphere_identity  # noqa: E402
@@ -144,16 +182,38 @@ def fetch(url, params=None, data=None, headers=None, timeout=20, form=None):
     elif form is not None:
         body, h["Content-Type"] = urlencode(form).encode(), "application/x-www-form-urlencoded"
     req = urllib.request.Request(url, data=body, headers=h, method="POST" if body is not None else "GET")
+
+    def read(r):
+        got = r.read(FETCH_MAX + 1)
+        if len(got) > FETCH_MAX:
+            raise Upstream(f"{urlsplit(url).netloc}: answer too large")
+        return got
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, r.read()
+        with same_host_opener.open(req, timeout=timeout) as r:
+            return r.status, read(r)
     except urllib.error.HTTPError as e:
         try:
-            return e.code, e.read()
+            return e.code, read(e)
         finally:
             e.close()
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
         raise Upstream(f"{urlsplit(url).netloc}: {type(e).__name__}") from None
+
+
+FETCH_MAX = 8_000_000   # the largest answer read from a source (a long series' full chapter list is ~2 MB)
+
+
+class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to https on the same host; anything else comes back as the 3xx itself."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        a, b = urlsplit(req.full_url), urlsplit(newurl)
+        if b.scheme != "https" or (b.hostname or "").lower() != (a.hostname or "").lower():
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+same_host_opener = urllib.request.build_opener(_SameHostRedirect)
 
 
 def fetch_json(url, params=None, **kw):
@@ -185,7 +245,7 @@ class TTLCache:
     """key -> value for a while. Requests for the same missing key at the same time wait for one answer."""
 
     def __init__(self, size=1000):
-        self.size, self.data, self.lock, self.pending = size, {}, threading.Lock(), {}
+        self.size, self.data, self.lock, self.pending, self.swept = size, {}, threading.Lock(), {}, 0.0
 
     def get(self, key, seconds, make, force=False):
         if not force and (hit := self.fresh(key, seconds)):
@@ -197,7 +257,7 @@ class TTLCache:
                 if not force and (hit := self.fresh(key, seconds)):
                     return hit[1]
                 value = make()
-                self.put(key, value)
+                self.put(key, value, seconds)
                 return value
         finally:
             with self.lock:
@@ -208,12 +268,17 @@ class TTLCache:
         hit = self.data.get(key)
         return hit if hit and time.time() - hit[0] < seconds else None
 
-    def put(self, key, value):
+    def put(self, key, value, seconds=3600):
         with self.lock:
+            now = time.time()
+            if now - self.swept > 60:   # entries past their own lifetime are never served again: they go
+                self.swept = now
+                for k in [k for k, v in self.data.items() if now - v[0] > v[2]]:
+                    del self.data[k]
             if len(self.data) >= self.size:   # the older half goes
                 for k in sorted(self.data, key=lambda k: self.data[k][0])[: self.size // 2]:
                     del self.data[k]
-            self.data[key] = (time.time(), value)
+            self.data[key] = (time.time(), value, seconds)
 
     def drop(self, *keys):
         for k in keys:
@@ -255,12 +320,7 @@ class JsonStore:
 
     def __init__(self, name):
         self.file, self.lock = STATE / name, threading.Lock()
-        try:
-            self.data = json.loads(self.file.read_text("utf-8"))
-            if not isinstance(self.data, dict):
-                self.data = {}
-        except (OSError, ValueError):
-            self.data = {}
+        self.data = load_json_dict(self.file)
 
     def get(self, key, default=None):
         return self.data.get(key, default)
@@ -270,13 +330,47 @@ class JsonStore:
             entry = dict(self.data.get(key) or {})
             entry.update(values)
             self.data[key] = entry
-            tmp = self.file.with_suffix(".tmp")
             try:
-                tmp.write_text(json.dumps(self.data, separators=(",", ":")), "utf-8")
-                tmp.replace(self.file)
+                save_json(self.file, self.data)
             except OSError as e:
                 log(f"[files] cannot save {self.file.name}: {type(e).__name__}")
             return entry
+
+
+def load_json_dict(file):
+    """The dict saved in `file`, or {} when there is none. A file that does not parse is kept aside
+    (<name>.bad-<time>) and logged, so starting empty never overwrites what was in it."""
+    try:
+        raw = file.read_bytes()
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        log(f"[files] cannot read {file.name}: {type(e).__name__}; starting empty")
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+        if isinstance(data, dict):
+            return data
+        problem = "not a JSON object"
+    except ValueError:
+        problem = "not valid JSON"
+    bad = file.with_name(f"{file.name}.bad-{time.strftime('%Y%m%d-%H%M%S')}")
+    try:
+        file.replace(bad)
+        log(f"[files] {file.name} was {problem}: kept as {bad.name}, starting empty")
+    except OSError as e:
+        log(f"[files] {file.name} was {problem} and could not be kept aside ({type(e).__name__}); starting empty")
+    return {}
+
+
+def save_json(file, data):
+    """Written whole to a temp file, flushed to disk, then swapped in."""
+    tmp = file.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(data, separators=(",", ":")))
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(file)
 
 
 # ------------------------------------------------------------- sign-in ----
@@ -319,11 +413,8 @@ class Gate:
         self.lock = threading.Lock()
         self.states = {}   # OAuth state -> (expires, where to go after)
         self._cfg, self._cfg_from = None, None
-        try:
-            saved = json.loads(self.file.read_text(encoding="utf-8"))
-            self.sessions = {k: v for k, v in saved.items() if isinstance(v, dict) and v.get("exp", 0) > time.time()}
-        except (OSError, ValueError, AttributeError):
-            self.sessions = {}
+        saved = load_json_dict(self.file)
+        self.sessions = {k: v for k, v in saved.items() if isinstance(v, dict) and v.get("exp", 0) > time.time()}
 
     def config(self):
         """github.json (and NewsMap's .env), re-read when they change, so editing them needs no restart."""
@@ -388,11 +479,12 @@ class Gate:
             return None
         return s
 
-    def sphere(self, token, host):
-        """The account the spherein.space gateway vouches for in X-Sphere-Auth, while it is allowed."""
+    def sphere(self, token, hostname):
+        """The account the spherein.space gateway vouches for in X-Sphere-Auth on `hostname` (this site's own
+        public name, never the request's Host), while it is allowed. Guest links are let in, read-only."""
         if not token:
             return None
-        p = sphere_identity(token, host)
+        p = sphere_identity(token, None, guests=True, expect_host=hostname)
         if not p or str(p.get("sub")) not in self.config()["allowed_ids"]:
             return None
         # A guest link is signed with the owner's id: it may read manga, never see or change the owner's AniList.
@@ -405,9 +497,7 @@ class Gate:
                 self._save()
 
     def _save(self):
-        tmp = self.file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.sessions), encoding="utf-8")
-        tmp.replace(self.file)
+        save_json(self.file, self.sessions)
 
 
 # ------------------------------------------------------------- AniList ----
@@ -950,10 +1040,19 @@ def resolve(kind, al_id, titles, pick):
     return out
 
 
+# At most this many titles are looked up at the sources at once; more fail fast rather than queue up.
+lookup_slots = threading.BoundedSemaphore(4)
+
+
 def chapters(al_id, titles, picks, force=False):
     def make():
-        futures = {k: source_pool.submit(resolve, k, al_id, titles, picks.get(k)) for k in ("md", "wc")}
-        found = {k: f.result() for k, f in futures.items()}
+        if not lookup_slots.acquire(blocking=False):
+            raise Problem(503, "Busy looking up other titles. Try again in a moment.")
+        try:
+            futures = {k: source_pool.submit(resolve, k, al_id, titles, picks.get(k)) for k in ("md", "wc")}
+            found = {k: f.result() for k, f in futures.items()}
+        finally:
+            lookup_slots.release()
         top = {k: max((c["n"] for c in v["chapters"] if c["n"] is not None), default=-1) for k, v in found.items()}
         prefer = "md" if found["md"]["chapters"] and top["md"] >= top["wc"] else "wc" if found["wc"]["chapters"] else "md"
         latest = max(top.values())
@@ -1112,6 +1211,10 @@ class Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+# Headers that only a request through the tunnel carries (Cloudflare's, and the gateway's X-Forwarded-*).
+LOCAL_NEVER = ("Cf-Connecting-IP", "Cf-Ray", "Cf-Visitor", "X-Forwarded-For", "X-Forwarded-Host", "X-Sphere-Auth")
+
+
 def digits(value, longest=9):
     """Plain ASCII digits only (str.isdigit also says yes to '²' and other digits int() refuses)."""
     return value.isascii() and value.isdigit() and len(value) <= longest
@@ -1161,16 +1264,30 @@ class Handler(BaseHTTPRequestHandler):
         return self.send(200, body, content_type, extra)
 
     # ---- who is asking ----
-    @property
-    def public(self):
-        return self.headers.get("Host", "").lower() == self.server.hostname
+    def local(self):
+        """Made on this PC itself, not through the tunnel. The gateway connects from loopback too, so what tells
+        them apart is the Host (the gateway always sends the public name) and the headers it and Cloudflare add."""
+        try:
+            loopback = ipaddress.ip_address(self.client_address[0]).is_loopback
+        except ValueError:
+            loopback = False
+        return (loopback and self.headers.get("Host", "").lower() in self.server.local_hosts
+                and not any(self.headers.get(h) for h in LOCAL_NEVER))
 
     def who(self):
         """The signed-in account; a request made on this PC itself (not through the tunnel) needs none."""
-        if not self.public and not self.headers.get("Cf-Connecting-IP") and not self.headers.get("Cf-Ray"):
+        if self.local():
             return {"login": "this PC", "local": True}
         gate = self.server.gate
-        return gate.user(self.cookie(SESSION_COOKIE)) or gate.sphere(self.headers.get("X-Sphere-Auth"), self.headers.get("Host"))
+        return gate.user(self.cookie(SESSION_COOKIE)) or gate.sphere(self.headers.get("X-Sphere-Auth"), self.server.hostname)
+
+    def bad_framing(self):
+        """A body this server would not read (any on GET/HEAD, chunked anywhere, or two lengths) would otherwise
+        be taken for the next request on the connection: refuse it and hang up."""
+        lengths = self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding") is not None or len(lengths) > 1:
+            return True
+        return self.command != "POST" and bool(lengths) and lengths[0].strip() != "0"
 
     def cookie(self, name):
         for part in self.headers.get("Cookie", "").split(";"):
@@ -1194,6 +1311,10 @@ class Handler(BaseHTTPRequestHandler):
     do_POST = do_GET
 
     def route(self):
+        self.body_read = False
+        if self.bad_framing():
+            self.close_connection = True
+            return self.send(400, "Bad request", extra={"Connection": "close"})
         try:
             self.handle_route()
         except Problem as e:
@@ -1212,6 +1333,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(500, {"error": "Something went wrong. Try again."})
             except Exception:
                 self.close_connection = True
+        finally:
+            if self.command == "POST" and not self.body_read:   # its body is still on the connection
+                self.close_connection = True
 
     def body(self):
         try:
@@ -1221,8 +1345,10 @@ class Handler(BaseHTTPRequestHandler):
         if not 0 <= length <= 4096:
             self.close_connection = True
             raise Problem(400, "Bad request")
+        raw = self.rfile.read(length)
+        self.body_read = len(raw) == length
         try:
-            data = json.loads(self.rfile.read(length) or b"{}")
+            data = json.loads(raw or b"{}")
         except ValueError:
             raise Problem(400, "Bad request") from None
         return data if isinstance(data, dict) else {}
@@ -1340,12 +1466,13 @@ class Handler(BaseHTTPRequestHandler):
                 # store a wrong match in sources.json for 14 days (and only real AniList ids get stored).
                 m = info(int(one("id")))
                 titles = [t for t in dict.fromkeys([m["romaji"], m["english"], m["title"]]) if t][:3]
-            return self.json(200, chapters(int(one("id")), titles, picks, one("refresh") == "1"))
+            # A guest reads what is cached (or looks it up once); only the owner can make it look again.
+            return self.json(200, chapters(int(one("id")), titles, picks, one("refresh") == "1" and not user.get("guest")))
         if path == "/api/pages":
             kind = one("src")
             if kind not in ("md", "wc"):
                 raise Problem(400, "Unknown source")
-            return self.json(200, pages(kind, one("cid"), one("saver") == "1", one("refresh") == "1"))
+            return self.json(200, pages(kind, one("cid"), one("saver") == "1", one("refresh") == "1" and not user.get("guest")))
         return self.json(404, {"error": "Not found"})
 
     def relay(self, target):
@@ -1393,7 +1520,8 @@ def main():
     DRY_RUN = args.dry_run
     server = Server(("127.0.0.1", args.port), Handler)
     server.hostname = args.hostname.strip().lower().strip(".")
-    server.hosts = {server.hostname, f"127.0.0.1:{args.port}", f"localhost:{args.port}"}
+    server.local_hosts = {f"127.0.0.1:{args.port}", f"localhost:{args.port}"}
+    server.hosts = {server.hostname} | server.local_hosts
     server.gate = Gate()
     threading.Thread(target=watch_for_stalls, name="stall-watch", daemon=True).start()
     log(f"MangaViewer on http://127.0.0.1:{args.port} for https://{server.hostname}{' (dry run: AniList is not changed)' if DRY_RUN else ''}")
