@@ -14,7 +14,7 @@ const HOST = 'manga.spherein.space';
 const GATEWAY = 'http://127.0.0.1:8700';
 const COMMENT = 'MangaViewer (Cloudflare Tunnel, via sphere-auth)';
 const DATA = path.join(process.env.LOCALAPPDATA || '.', 'MangaViewer');
-const NOVA = process.env.NOVA_CONFIG || path.join(os.homedir(), 'Desktop', 'waifu', 'config.json');
+const NOVA = process.env.NOVA_CONFIG || path.join(os.homedir(), 'Desktop', 'Infrastructure', 'waifu', 'config.json');
 const nova = fs.existsSync(NOVA) ? JSON.parse(fs.readFileSync(NOVA, 'utf8').replace(/^\uFEFF/, '')) : {};
 const pick = (k) => process.env[k.toUpperCase()] || nova[k];
 const token = process.env.CLOUDFLARE_API_TOKEN || fs.readFileSync(nova.cloudflare_key_file, 'utf8').replace(/^\uFEFF/, '').trim();
