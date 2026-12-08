@@ -80,14 +80,14 @@ python server.py --port 8800 --dry-run   # a test copy that never changes AniLis
 - Requests from loopback with `Host: 127.0.0.1:<port>` (or `localhost:<port>`) and none of the headers
   Cloudflare or the gateway add (`Cf-*`, `X-Forwarded-*`, `X-Sphere-Auth`) need no sign-in (for tests on
   this PC). A GET/HEAD with a body, or any chunked request, is refused with 400 and the connection closed.
-- Through the tunnel you sign in with **Continue with GitHub** (`%LOCALAPPDATA%\MangaViewer\github.json`:
-  `client_id`, `client_secret`, `allowed_ids`; without `allowed_ids` it uses NewsMap's
-  `ADMIN_GITHUB_IDS`). The sphere-auth gateway's `X-Sphere-Auth` header also works.
+- Through the tunnel the only way in is the sphere-auth gateway: every request needs its v2 `X-Sphere-Auth`
+  assertion, pinned to this site's host and signed for one of NewsMap's `ADMIN_GITHUB_IDS`. There is no
+  sign-in of its own (no GitHub app, no cookies); `/login` only points at the gateway.
 - A sphere-auth **guest link** (`amr: ["guest"]`) can browse and read, but sees AniList as not connected
   and cannot change progress.
 - `/img` follows no redirects, passes on only JPEG/PNG/WebP/GIF/AVIF (up to 20 MB), and sends a sandbox CSP.
   The app page's CSP allows its inline script by hash, worked out from `index.html` on every change.
 - The AniList token is NewsMap's `data/anilist.json`, opened with DPAPI as the same Windows user. It
   never reaches the page, and neither does the AniList account name.
-- State lives in `%LOCALAPPDATA%\MangaViewer\` (`sessions.json`, `sources.json`, `server.log`), and
+- State lives in `%LOCALAPPDATA%\MangaViewer\` (`sources.json`, `server.log`), and
   `MANGAVIEWER_DATA` overrides that folder.
