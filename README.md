@@ -64,7 +64,7 @@ second.
 | --- | --- |
 | Public | https://manga.spherein.space behind the sphere-auth gateway (`enforce`): sign in at auth.spherein.space; the site trusts the gateway's `X-Sphere-Auth` header, so it needs no GitHub app of its own |
 | Service | scheduled task **SphereManga** (`scripts/install.ps1`): pythonw runs `server.py --port 8799` at logon and every 5 minutes if it is not running, and again a minute after a crash |
-| Tunnel | `node scripts/tunnel-add.mjs add` / `remove` (one ingress rule + DNS record; every other hostname is probed before and after, and the ingress is restored if any got worse) |
+| Tunnel | the shared script in auth-spherein-space: `npm run tunnel-add -- manga.spherein.space` (or `node scripts/tunnel-add.mjs remove manga.spherein.space`; one ingress rule + DNS record; every other hostname is probed before and after, and the ingress is restored if any got worse) |
 | Status | `manga` entry in Nova's `config.json` `services` (status.spherein.space, Nova's repair loop) |
 
 Restart: stop the pythonw process running this `server.py`, then `schtasks /Run /TN SphereManga`.
