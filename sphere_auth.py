@@ -1,111 +1,110 @@
-# Copied from the sphere-auth gateway's clients/sphere_auth.py (its verifier).
+# Generated from auth-spherein-space/clients/sphere_auth.py. Do not edit in place: change the canonical file and run npm run clients:sync there.
 r"""Trust the sphere-auth gateway's X-Sphere-Auth header in a Python site.
 
-    from sphere_auth import identity
-    who = identity(request.headers.get("x-sphere-auth"), request.headers.get("host"))
+    from sphere_auth import identity, is_guest
+    who = identity(request.headers.get("x-sphere-auth"), None, expect_host="west.spherein.space")
     if who and who["sub"] in ALLOWED_GITHUB_IDS: ...treat as signed in...
 
-Better, pin the site's own name instead of trusting the Host header:
-    identity(token, None, expect_host="west.spherein.space")
+Always pin the site's own name with expect_host. Without it the request's Host header is
+trusted, which lets a token minted for another site be replayed here with a matching Host.
 
-Guest links: a guest's assertion carries the owner's "sub" with amr ["guest"]. They are
-turned away (None) unless the site asks for them with guests=True, and then the site must
-check "guest" in who["amr"] before anything a guest shouldn't do.
+The header: v2.<base64url(JSON payload)>.<base64url(Ed25519 signature over "v2." + payload)>,
+payload {sub, login, host, amr, iat, exp}. The gateway mints one per request, valid 60 s.
+The old v1 (HMAC with a shared key) is refused: the gateway no longer has that key.
 
-v2 (Ed25519) needs the `cryptography` package and reads %LOCALAPPDATA%\sphere-auth\signing.pub
-(SPHERE_AUTH_PUBLIC_KEY_FILE overrides). It changes whenever the gateway restarts, so it is
-read on every call. v1 (HMAC) reads %LOCALAPPDATA%\sphere-auth\shared.key (SPHERE_AUTH_KEY_FILE
-overrides). No key file: always None, so the site keeps working with its own sign-in only.
+Guest links and People: a guest's assertion carries the owner's "sub" with "guest" in amr.
+They are turned away (None) unless the site asks for them with guests=True, and then the site
+must check is_guest(who) before anything a guest shouldn't do.
+
+Needs the `cryptography` package. The public key is %LOCALAPPDATA%\sphere-auth\signing.pub
+(SPHERE_AUTH_PUBLIC_KEY_FILE overrides); the gateway writes a new one on every start, so it is
+read again whenever the file's modification time changes. No key file: always None.
 """
 import base64
-import hashlib
-import hmac
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
 HEADER = "x-sphere-auth"
 
+_lock = threading.Lock()
+_cache = {}  # path -> (mtime_ns, key or None)
 
-def _data_file(env, name):
-    return Path(os.environ.get(env) or str(Path(os.environ.get("LOCALAPPDATA", "~")) / "sphere-auth" / name)).expanduser()
 
-
-def _shared_key():
-    try:
-        return bytes.fromhex(_data_file("SPHERE_AUTH_KEY_FILE", "shared.key").read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return None
+def _key_file():
+    return Path(os.environ.get("SPHERE_AUTH_PUBLIC_KEY_FILE")
+                or str(Path(os.environ.get("LOCALAPPDATA", "~")) / "sphere-auth" / "signing.pub")).expanduser()
 
 
 def _public_key():
+    f = _key_file()
     try:
-        from cryptography.hazmat.primitives.serialization import load_pem_public_key
-        return load_pem_public_key(_data_file("SPHERE_AUTH_PUBLIC_KEY_FILE", "signing.pub").read_bytes())
-    except Exception:  # no package, no file, bad file: no v2
+        m = f.stat().st_mtime_ns
+    except OSError:
         return None
+    with _lock:
+        c = _cache.get(str(f))
+        if c and c[0] == m:
+            return c[1]
+        try:
+            from cryptography.hazmat.primitives.serialization import load_pem_public_key
+            key = load_pem_public_key(f.read_bytes())
+        except Exception:  # no package, unreadable or bad file: no key
+            key = None
+        _cache[str(f)] = (m, key)
+        return key
 
 
 def _b64(s):
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
-def _checked(version, body, sig):
-    if version == "v1":
-        key = _shared_key()
-        if not key:
-            return False
-        want = hmac.new(key, ("v1." + body).encode(), hashlib.sha256).digest()
-        return hmac.compare_digest(_b64(sig), want)
-    if version == "v2":
-        key = _public_key()
-        if key is None:
-            return False
-        try:
-            key.verify(_b64(sig), ("v2." + body).encode())
-            return True
-        except Exception:
-            return False
-    return False
-
-
 def _norm(h):
-    return (h or "").split(":")[0].lower()
+    return str(h or "").split(":")[0].lower()
+
+
+def is_guest(p):
+    """True when a verified payload came from a guest link or a People member."""
+    amr = p.get("amr") if isinstance(p, dict) else None
+    return isinstance(amr, list) and "guest" in amr
 
 
 def identity(token, host, now=None, guests=False, expect_host=None):
     """The verified payload ({sub, login, host, amr, iat, exp}) or None.
 
     expect_host: the site's own hostname (or a list of them). When given, the assertion
-    must name one of those and the request's Host header (`host`) is not consulted, so a
-    token minted for another site cannot be replayed here with a matching Host header.
+    must name one of those and the request's Host header (`host`) is not consulted.
     """
     if not isinstance(token, str):
         return None
     parts = token.split(".")
-    if len(parts) != 3:
+    if len(parts) != 3 or parts[0] != "v2" or not parts[1] or not parts[2]:
+        return None
+    key = _public_key()
+    if key is None:
         return None
     try:
-        if not _checked(parts[0], parts[1], parts[2]):
-            return None
+        key.verify(_b64(parts[2]), ("v2." + parts[1]).encode())
         p = json.loads(_b64(parts[1]))
-    except (ValueError, TypeError):
+    except Exception:
         return None
     now = time.time() if now is None else now
     if expect_host:
         allowed = [_norm(h) for h in ([expect_host] if isinstance(expect_host, str) else expect_host)]
     else:
         allowed = [_norm(host)]
-    if not isinstance(p, dict) or not p.get("host") or p.get("host") not in allowed or not p.get("exp", 0) >= now or p.get("iat", 0) > now + 30:
+    if not isinstance(p, dict) or not isinstance(p.get("host"), str) or _norm(p["host"]) not in allowed or "" in allowed:
+        return None
+    exp, iat = p.get("exp"), p.get("iat")
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (exp, iat)):
         return None
     # The gateway mints them for 60 s: anything claiming to live much longer was not made by it.
-    try:
-        if p["exp"] > now + 120 or p["exp"] - p["iat"] > 120:
-            return None
-    except (KeyError, TypeError):
+    if not (exp >= now and iat <= now + 30 and exp <= now + 120 and exp - iat <= 120):
         return None
-    amr = p.get("amr")
-    if not guests and (not isinstance(amr, list) or "guest" in amr):
+    if not isinstance(p.get("amr"), list):
+        return None
+    if not guests and is_guest(p):
         return None
     return p
