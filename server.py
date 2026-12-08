@@ -28,6 +28,7 @@ Python 3.10+, standard library only:  python server.py [--port 8799] [--dry-run]
 """
 import argparse
 import base64
+import gzip
 import hashlib
 import hmac
 import http.client
@@ -37,6 +38,7 @@ import os
 import re
 import secrets
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -213,7 +215,21 @@ class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-same_host_opener = urllib.request.build_opener(_SameHostRedirect)
+class _SharedTLS(urllib.request.HTTPSHandler):
+    """One TLS context for every request to a source, made at the first one. urllib otherwise builds a new
+    one per request, which reads Windows' certificate store again each time (about 25 ms of CPU)."""
+
+    shared = None
+
+    def https_open(self, req):
+        if _SharedTLS.shared is None:
+            context = ssl.create_default_context()
+            context.set_alpn_protocols(["http/1.1"])
+            _SharedTLS.shared = context
+        return self.do_open(http.client.HTTPSConnection, req, context=_SharedTLS.shared)
+
+
+same_host_opener = urllib.request.build_opener(_SameHostRedirect, _SharedTLS)
 
 
 def fetch_json(url, params=None, **kw):
@@ -1123,7 +1139,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None   # urllib then raises HTTPError for the 3xx
 
 
-relay_opener = urllib.request.build_opener(_NoRedirect)
+relay_opener = urllib.request.build_opener(_NoRedirect, _SharedTLS)
 
 
 # -------------------------------------------------------------- server ----
@@ -1168,15 +1184,35 @@ def safe_next(value):
 
 APP_PATHS = re.compile(r"^/(?:search|browse|library|manga/\d{1,9}(?:/(?:md|wc)/[\w-]{1,40})?)?/?$")
 
-# Files are kept in memory with an ETag, and read again only when they change on disk.
+# Text answers (pages, scripts, JSON) go out gzipped to whoever accepts it: the tunnel carries a quarter of the bytes.
+GZIP_TYPES = ("text/", "application/json", "application/manifest+json", "image/svg+xml")
+GZIP_MIN = 1024   # below this the saving is not worth the header
+
+
+def gzip_ok(content_type):
+    return content_type.startswith(GZIP_TYPES)
+
+
+def accepts_gzip(headers):
+    for part in headers.get("Accept-Encoding", "").lower().split(","):
+        name, _, q = part.strip().partition(";")
+        if name.strip() in ("gzip", "x-gzip"):
+            return q.replace(" ", "") not in ("q=0", "q=0.0", "q=0.00", "q=0.000")
+    return False
+
+
+# Files are kept in memory with an ETag (and gzipped once, when that is smaller), and read again only when
+# they change on disk.
 _assets, _assets_lock = {}, threading.Lock()
 
 
 def asset(path):
+    """(body, etag, gzipped body or None) of a file, or None when it is missing."""
     found = _assets.get(path)
     if found is None:
         def parse(raw):
-            return raw, '"' + hashlib.blake2b(raw, digest_size=12).hexdigest() + '"'
+            packed = gzip.compress(raw, 9, mtime=0) if len(raw) >= GZIP_MIN else raw
+            return raw, '"' + hashlib.blake2b(raw, digest_size=12).hexdigest() + '"', packed if len(packed) < len(raw) else None
         with _assets_lock:
             found = _assets.setdefault(path, WatchedFile(path, parse))
     return found.get()
@@ -1234,11 +1270,18 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     # ---- answering ----
-    def send(self, status, body=b"", content_type="text/plain; charset=utf-8", extra=None):
+    def send(self, status, body=b"", content_type="text/plain; charset=utf-8", extra=None, packed=None):
+        """`packed`: the body already gzipped (a file's, made once); other text is gzipped here as it goes out."""
         if isinstance(body, str):
             body = body.encode()
+        headers = {**HEADERS, "Content-Type": content_type, "Cache-Control": "no-store", **(extra or {})}
+        if status == 200 and len(body) >= GZIP_MIN and gzip_ok(content_type):
+            headers["Vary"] = "Accept-Encoding"
+            if accepts_gzip(self.headers):
+                body = packed if packed is not None else gzip.compress(body, 5, mtime=0)
+                headers["Content-Encoding"] = "gzip"
+        headers["Content-Length"] = str(len(body))
         self.send_response(status)
-        headers = {**HEADERS, "Content-Type": content_type, "Content-Length": str(len(body)), "Cache-Control": "no-store", **(extra or {})}
         if status == 304:
             del headers["Content-Type"], headers["Content-Length"]
         for key, value in headers.items():
@@ -1255,13 +1298,19 @@ class Handler(BaseHTTPRequestHandler):
         found = asset(path)
         if not found:
             return self.send(404, "Not found")
-        body, etag = found
+        body, etag, packed = found
+        if packed is None or not gzip_ok(content_type):
+            packed = None
+        elif accepts_gzip(self.headers):
+            etag = etag[:-1] + '-gz"'   # the gzipped copy is a different answer, so it gets its own strong ETag
         extra = {"Cache-Control": cache, "ETag": etag}
+        if packed is not None:
+            extra["Vary"] = "Accept-Encoding"
         if content_type.startswith("text/html"):
-            extra["Content-Security-Policy"] = app_csp(body, etag)
+            extra["Content-Security-Policy"] = app_csp(body, found[1])
         if etag in self.headers.get("If-None-Match", ""):
             return self.send(304, b"", content_type, extra)
-        return self.send(200, body, content_type, extra)
+        return self.send(200, body, content_type, extra, packed)
 
     # ---- who is asking ----
     def local(self):
@@ -1488,12 +1537,39 @@ class Handler(BaseHTTPRequestHandler):
                 kind = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
                 if kind not in IMAGE_TYPES:
                     return self.send(502, "Not an image")
-                data = r.read(IMAGE_MAX + 1)
+                # A page image never changes at its address, so a browser that has it need not ask again.
+                extra = {"Cache-Control": "private, max-age=604800, immutable", "Content-Security-Policy": IMG_CSP}
+                size = (r.headers.get("Content-Length") or "").strip()
+                if r.status == 200 and digits(size) and 0 < int(size) <= IMAGE_MAX and not r.headers.get("Content-Encoding"):
+                    return self.relay_stream(r, int(size), kind, extra)
+                data = r.read(IMAGE_MAX + 1)   # no length given: read whole (it has to be counted before it is sent)
                 if len(data) > IMAGE_MAX:
                     return self.send(502, "Image too large")
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
             return self.send(502, "Image unavailable")
-        return self.send(200, data, kind, {"Cache-Control": "private, max-age=86400", "Content-Security-Policy": IMG_CSP})
+        return self.send(200, data, kind, extra)
+
+    def relay_stream(self, r, size, kind, extra):
+        """Passes an image of known size on as it arrives, 64 KB at a time, instead of holding all of it."""
+        self.send_response(200)
+        for key, value in {**HEADERS, "Content-Type": kind, "Content-Length": str(size), **extra}.items():
+            self.send_header(key, value)
+        self.end_headers()
+        if self.command == "HEAD":
+            return None
+        left = size
+        try:
+            while left > 0:
+                chunk = r.read(min(65536, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+        except (OSError, http.client.HTTPException):
+            pass
+        if left:   # the source or the reader went away part way: the headers are out, so all that is left is to hang up
+            self.close_connection = True
+        return None
 
 
 def watch_for_stalls():

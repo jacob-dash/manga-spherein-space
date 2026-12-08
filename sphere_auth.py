@@ -99,6 +99,12 @@ def identity(token, host, now=None, guests=False, expect_host=None):
         allowed = [_norm(host)]
     if not isinstance(p, dict) or not p.get("host") or p.get("host") not in allowed or not p.get("exp", 0) >= now or p.get("iat", 0) > now + 30:
         return None
+    # The gateway mints them for 60 s: anything claiming to live much longer was not made by it.
+    try:
+        if p["exp"] > now + 120 or p["exp"] - p["iat"] > 120:
+            return None
+    except (KeyError, TypeError):
+        return None
     amr = p.get("amr")
     if not guests and (not isinstance(amr, list) or "guest" in amr):
         return None
