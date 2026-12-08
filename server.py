@@ -17,12 +17,11 @@ Reading the last page of a chapter moves the AniList progress up (never down),
 with the AniList account connected in NewsMap (its DPAPI-sealed data/anilist.json),
 as AnimeViewer does for anime.
 
-It listens on loopback only. A Cloudflare Tunnel rule would put it on
-https://<hostname>; there everything but the sign-in page needs a session, from
-"Continue with GitHub" (%LOCALAPPDATA%\\MangaViewer\\github.json: client_id,
-client_secret, allowed_ids; with no allowed_ids, NewsMap's ADMIN_GITHUB_IDS), or
-the sphere-auth gateway's X-Sphere-Auth header. Requests made on this PC itself,
-not through the tunnel, need no sign-in.
+It listens on loopback only. A Cloudflare Tunnel rule puts it on https://<hostname>
+behind the sphere-auth gateway; there every request needs the gateway's v2
+X-Sphere-Auth assertion for this host, signed for one of NewsMap's ADMIN_GITHUB_IDS.
+It has no sign-in of its own. Requests made on this PC itself, not through the
+tunnel, need no sign-in.
 
 Python 3.10+, standard library only:  python server.py [--port 8799] [--dry-run]
 """
@@ -30,13 +29,11 @@ import argparse
 import base64
 import gzip
 import hashlib
-import hmac
 import http.client
 import ipaddress
 import json
 import os
 import re
-import secrets
 import socket
 import ssl
 import sys
@@ -127,9 +124,6 @@ OPEN = {   # served without a session
     "/icon.svg": (WEB / "icon.svg", "image/svg+xml"),
     "/tv.js": (WEB / "tv.js", "text/javascript"),
 }
-COOKIE_DAYS = 365
-SESSION_COOKIE, STATE_COOKIE = "__Host-manga", "__Host-manga_oauth"
-MAX_SESSIONS = 30
 HEADERS = {
     "X-Robots-Tag": "noindex, nofollow",
     "X-Content-Type-Options": "nosniff",
@@ -390,17 +384,19 @@ def save_json(file, data):
 
 
 # ------------------------------------------------------------- sign-in ----
-# "Continue with GitHub": a GitHub app (client id and secret in github.json in
-# the data folder) and the GitHub account ids allowed in. The GitHub token is
-# used once, to ask who signed in, and never kept.
+# There is no sign-in here: the sphere-auth gateway signs people in (GitHub + security key) and
+# vouches for them in X-Sphere-Auth. The GitHub account ids let in are NewsMap's ADMIN_GITHUB_IDS.
 
-AUTHORIZE = "https://github.com/login/oauth/authorize"
-TOKEN = "https://github.com/login/oauth/access_token"
-NEWSMAP_ENV = Path(os.environ.get("NEWSMAP_DIR") or Path.home() / "Desktop" / "NewsMap") / ".env"
+def _newsmap_dir():
+    if os.environ.get("NEWSMAP_DIR"):
+        return Path(os.environ["NEWSMAP_DIR"])
+    for found in (ROOT.parent / "NewsMap", Path.home() / "Desktop" / "Infrastructure" / "NewsMap"):
+        if (found / ".env").is_file():
+            return found
+    return Path.home() / "Desktop" / "NewsMap"
 
 
-def _hash(text):
-    return hashlib.sha256(text.encode()).hexdigest()
+NEWSMAP_ENV = _newsmap_dir() / ".env"
 
 
 def parse_env(raw):
@@ -412,88 +408,20 @@ def parse_env(raw):
     return found
 
 
-def parse_object(raw):
-    data = json.loads(raw)
-    if not isinstance(data, dict):
-        raise ValueError("not an object")
-    return data
-
-
 newsmap_env = WatchedFile(NEWSMAP_ENV, parse_env, {})
 
 
 class Gate:
     def __init__(self):
-        self.file = STATE / "sessions.json"
-        self.github = WatchedFile(STATE / "github.json", parse_object, {})
-        self.lock = threading.Lock()
-        self.states = {}   # OAuth state -> (expires, where to go after)
-        self._cfg, self._cfg_from = None, None
-        saved = load_json_dict(self.file)
-        self.sessions = {k: v for k, v in saved.items() if isinstance(v, dict) and v.get("exp", 0) > time.time()}
+        self._ids, self._ids_from = frozenset(), None
 
-    def config(self):
-        """github.json (and NewsMap's .env), re-read when they change, so editing them needs no restart."""
-        raw, env = self.github.get(), newsmap_env.get()
-        if self._cfg_from is None or self._cfg_from[0] is not raw or self._cfg_from[1] is not env:
-            cfg = dict(raw)
-            ids = cfg.get("allowed_ids")
-            if not ids:   # the same people as NewsMap, when github.json names nobody
-                ids = env.get("ADMIN_GITHUB_IDS", "").replace(" ", "").split(",")
-            cfg["allowed_ids"] = frozenset(str(i) for i in ids if str(i).isdigit())
-            self._cfg, self._cfg_from = cfg, (raw, env)
-        return self._cfg
-
-    def ready(self):
-        cfg = self.config()
-        return bool(cfg.get("client_id") and cfg.get("client_secret") and cfg["allowed_ids"])
-
-    def begin(self, next_path, redirect_uri):
-        cfg, state = self.config(), secrets.token_urlsafe(24)
-        now = time.time()
-        with self.lock:
-            self.states = {k: v for k, v in self.states.items() if v[0] > now}
-            if len(self.states) > 200:
-                self.states.clear()
-            self.states[state] = (now + 600, next_path)
-        query = urlencode({"client_id": cfg["client_id"], "redirect_uri": redirect_uri, "state": state, "allow_signup": "false"})
-        return state, f"{AUTHORIZE}?{query}"
-
-    def finish(self, state, cookie_state, code, redirect_uri):
-        """(session token, where to go) for a good callback, else raises Problem."""
-        with self.lock:
-            entry = self.states.pop(state, None) if state else None
-        if not entry or entry[0] < time.time() or not cookie_state or not hmac.compare_digest(state, cookie_state) or not code:
-            raise Problem(400, "This sign-in did not start in this browser, or took too long. Start again.")
-        cfg = self.config()
-        token = fetch_json(TOKEN, form={"client_id": cfg["client_id"], "client_secret": cfg["client_secret"],
-                                        "code": code, "redirect_uri": redirect_uri}).get("access_token")
-        if not token:
-            raise Problem(502, "GitHub did not finish the sign-in. Start again.")
-        user = fetch_json("https://api.github.com/user", headers={"Authorization": f"Bearer {token}",
-                                                                  "Accept": "application/vnd.github+json"})
-        gid, login = str(user.get("id") or ""), str(user.get("login") or "")
-        if not gid.isdigit() or gid not in cfg["allowed_ids"]:
-            log(f"[sign-in] GitHub account {login} ({gid}) is not allowed")
-            raise Problem(403, f"The GitHub account {login or 'you used'} is not allowed here.")
-        session = secrets.token_urlsafe(32)
-        with self.lock:
-            live = sorted(((k, v) for k, v in self.sessions.items() if v["exp"] > time.time()), key=lambda kv: kv[1]["exp"])
-            self.sessions = dict(live[-(MAX_SESSIONS - 1):])
-            self.sessions[_hash(session)] = {"exp": time.time() + COOKIE_DAYS * 86400, "id": gid, "login": login,
-                                             "avatar": str(user.get("avatar_url") or "")}
-            self._save()
-        log(f"[sign-in] GitHub sign-in: {login} ({gid})")
-        return session, entry[1]
-
-    def user(self, token):
-        """The signed-in GitHub account for this cookie, while it is still allowed."""
-        if not token or len(token) > 200:
-            return None
-        s = self.sessions.get(_hash(token))
-        if not s or s["exp"] < time.time() or s["id"] not in self.config()["allowed_ids"]:
-            return None
-        return s
+    def allowed_ids(self):
+        """NewsMap's ADMIN_GITHUB_IDS, re-read when its .env changes, so editing it needs no restart."""
+        env = newsmap_env.get()
+        if self._ids_from is not env:
+            ids = env.get("ADMIN_GITHUB_IDS", "").replace(" ", "").split(",")
+            self._ids, self._ids_from = frozenset(i for i in ids if i.isascii() and i.isdigit()), env
+        return self._ids
 
     def sphere(self, token, hostname):
         """The account the spherein.space gateway vouches for in X-Sphere-Auth on `hostname` (this site's own
@@ -501,19 +429,11 @@ class Gate:
         if not token:
             return None
         p = sphere_identity(token, None, guests=True, expect_host=hostname)
-        if not p or str(p.get("sub")) not in self.config()["allowed_ids"]:
+        if not p or str(p.get("sub")) not in self.allowed_ids():
             return None
         # A guest link is signed with the owner's id: it may read manga, never see or change the owner's AniList.
         amr = p.get("amr") if isinstance(p.get("amr"), list) else []
         return {"id": str(p["sub"]), "login": str(p.get("login") or ""), "avatar": "", "sphere": True, "guest": "guest" in amr}
-
-    def sign_out(self, token):
-        with self.lock:
-            if token and self.sessions.pop(_hash(token), None):
-                self._save()
-
-    def _save(self):
-        save_json(self.file, self.sessions)
 
 
 # ------------------------------------------------------------- AniList ----
@@ -1157,12 +1077,6 @@ a.btn svg{width:20px;height:20px}a.alt{display:inline-block;margin-top:14px;colo
 LOGO = ('<svg class="logo" viewBox="0 0 512 512" aria-hidden="true"><rect width="512" height="512" rx="112" fill="#2a2926"/>'
         '<path d="M136 150c40-14 80-14 120 8v220c-40-22-80-22-120-8z" fill="#d97757"/>'
         '<path d="M376 150c-40-14-80-14-120 8v220c40-22 80-22 120-8z" fill="#ece8e1"/></svg>')
-GITHUB_MARK = ('<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 '
-               '7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53'
-               '.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2'
-               '-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12'
-               '.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 '
-               '0 0016 8c0-4.42-3.58-8-8-8z"/></svg>')
 
 
 def message_page(title, text, link="/login", label="Try again", bad=False, alt=None):
@@ -1171,7 +1085,7 @@ def message_page(title, text, link="/login", label="Try again", bad=False, alt=N
             f'initial-scale=1"><meta name="robots" content="noindex, nofollow"><meta name="theme-color" content="#1b1a18">'
             f'<title>{esc(title)} · Manga</title><link rel="icon" href="/icon.svg"><style>{PAGE_CSS}</style></head><body><main>{LOGO}'
             f'<h1>{esc(title)}</h1><p class="{"bad" if bad else ""}">{esc(text)}</p>'
-            f'<a class="btn" href="{esc(link)}">{GITHUB_MARK if "auth/github" in link else ""}{esc(label)}</a>'
+            f'<a class="btn" href="{esc(link)}">{esc(label)}</a>'
             + (f'<a class="alt" href="{esc(alt[0])}">{esc(alt[1])}</a>' if alt else "") + '</main></body></html>')
 
 
@@ -1327,8 +1241,7 @@ class Handler(BaseHTTPRequestHandler):
         """The signed-in account; a request made on this PC itself (not through the tunnel) needs none."""
         if self.local():
             return {"login": "this PC", "local": True}
-        gate = self.server.gate
-        return gate.user(self.cookie(SESSION_COOKIE)) or gate.sphere(self.headers.get("X-Sphere-Auth"), self.server.hostname)
+        return self.server.gate.sphere(self.headers.get("X-Sphere-Auth"), self.server.hostname)
 
     def bad_framing(self):
         """A body this server would not read (any on GET/HEAD, chunked anywhere, or two lengths) would otherwise
@@ -1337,20 +1250,6 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Transfer-Encoding") is not None or len(lengths) > 1:
             return True
         return self.command != "POST" and bool(lengths) and lengths[0].strip() != "0"
-
-    def cookie(self, name):
-        for part in self.headers.get("Cookie", "").split(";"):
-            key, _, value = part.strip().partition("=")
-            if key == name:
-                return value
-        return ""
-
-    @staticmethod
-    def cookie_header(name, value, age):
-        return f"{name}={value}; Max-Age={age}; Path=/; HttpOnly; Secure; SameSite=Lax"
-
-    def redirect_uri(self):
-        return f"https://{self.server.hostname}/auth/github/callback"
 
     # ---- routes ----
     def do_GET(self):
@@ -1403,7 +1302,7 @@ class Handler(BaseHTTPRequestHandler):
         return data if isinstance(data, dict) else {}
 
     def handle_route(self):
-        gate, server = self.server.gate, self.server
+        server = self.server
         host = self.headers.get("Host", "").lower()
         if host not in server.hosts:
             self.close_connection = True
@@ -1421,36 +1320,12 @@ class Handler(BaseHTTPRequestHandler):
         user = self.who()
         html = lambda text, status=200, extra=None: self.send(status, text, "text/html; charset=utf-8", extra)  # noqa: E731
 
-        # ---- signing in ----
+        # ---- signing in (at the gateway) ----
         if path == "/login" and method != "POST":
-            nxt = safe_next(one("next"))
             if user:
-                return self.send(303, extra={"Location": nxt})
-            if not gate.ready():
-                return html(message_page("Not set up", "GitHub sign-in needs github.json in the MangaViewer data folder.",
-                                         "/.sphere/login", "Sign in with spherein.space", True), 503)
-            return html(message_page("Manga", "Sign in to read and keep your AniList up to date on this device.",
-                                     "/auth/github?" + urlencode({"next": nxt}), "Continue with GitHub",
-                                     alt=("/.sphere/login", "Sign in with spherein.space")))
-        if path == "/auth/github" and method != "POST":
-            if user or not gate.ready():
-                return self.send(303, extra={"Location": "/"})
-            state, address = gate.begin(safe_next(one("next")), self.redirect_uri())
-            return self.send(303, extra={"Location": address, "Set-Cookie": self.cookie_header(STATE_COOKIE, state, 600)})
-        if path == "/auth/github/callback" and method != "POST":
-            clear = self.cookie_header(STATE_COOKIE, "", 0)
-            if one("error"):
-                text = "The sign-in was cancelled on GitHub." if one("error") == "access_denied" else "GitHub did not finish the sign-in."
-                return html(message_page("Sign-in cancelled", text, "/login", "Start again", True), 400, {"Set-Cookie": clear})
-            try:
-                token, nxt = gate.finish(one("state"), self.cookie(STATE_COOKIE), one("code"), self.redirect_uri())
-            except Problem as e:
-                return html(message_page("Could not sign in", e.text, "/login", "Start again", True), e.status, {"Set-Cookie": clear})
-            except (Upstream, ValueError) as e:
-                log(f"[sign-in] GitHub callback failed: {type(e).__name__}")
-                return html(message_page("Could not sign in", "GitHub could not be reached. Try again in a moment.",
-                                         "/login", "Start again", True), 502, {"Set-Cookie": clear})
-            return self.send(303, extra={"Location": nxt, "Set-Cookie": [clear, self.cookie_header(SESSION_COOKIE, token, COOKIE_DAYS * 86400)]})
+                return self.send(303, extra={"Location": safe_next(one("next"))})
+            return html(message_page("Manga", "Sign in with spherein.space to read and keep your AniList up to date.",
+                                     "/.sphere/login", "Sign in with spherein.space"), 401)
         if path in OPEN and method != "POST":
             return self.file(*OPEN[path], *(("no-cache",) if path == "/tv.js" else ()))
         if not user:
@@ -1462,9 +1337,6 @@ class Handler(BaseHTTPRequestHandler):
 
         if method == "POST":
             data = self.body()
-            if path == "/api/logout":
-                gate.sign_out(self.cookie(SESSION_COOKIE))
-                return self.json(200, {"ok": True}, {"Set-Cookie": self.cookie_header(SESSION_COOKIE, "", 0)})
             if path == "/api/read":
                 if user.get("guest"):
                     raise Problem(403, "A guest link cannot change AniList.")
