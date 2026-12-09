@@ -1445,15 +1445,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def watch_for_stalls():
-    """Writes every thread's stack to the log while the whole process is frozen for 5 s."""
+    """Writes every thread's stack to the log while the whole process is frozen (10 s; often from 5 s)."""
     import faulthandler
     try:
         sys.stderr.fileno()
     except (AttributeError, OSError, ValueError):
         return
     while True:
-        faulthandler.dump_traceback_later(5, file=sys.stderr)
-        time.sleep(1)
+        # re-armed every 5 s (it was every 1 s); the 10 s timeout stays above that, so a
+        # normal loop never fires it and any freeze of 10 s or more (often from 5 s) is dumped
+        faulthandler.dump_traceback_later(10, file=sys.stderr)
+        time.sleep(5)
 
 
 def main():
