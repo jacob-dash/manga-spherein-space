@@ -1,10 +1,11 @@
+// Generated from auth-spherein-space/clients/tv.js. Do not edit in place: change the canonical file and run npm run clients:sync there.
 /* tv.js — shared TV / remote-control support for the spherein.space apps.
  *
  * Load it synchronously in <head> (before CSS-dependent paint):  <script src="/tv.js"></script>
  *
  * - Turns TV mode on for TV browsers (Tizen, webOS, Android/Google TV, Fire TV, ...) by user agent; there is
  *   no setting. ?tv=1 / ?tv=0 forces it on/off for one page load (for testing).
- * - In TV mode: adds class "tv" to <html>, a strong focus ring, arrow-key spatial navigation between every
+ * - In TV mode: adds class "tv" to <html>, asks small-viewport TV browsers for a 1920-wide page, a strong focus ring, arrow-key spatial navigation between every
  *   focusable thing, Back button (Escape / Backspace / Tizen 10009 / webOS 461) -> closes open dialog or goes back,
  *   media keys (play/pause/ff/rw/stop) -> the visible <video>.
  *
@@ -22,7 +23,7 @@
  */
 (function () {
   'use strict';
-  var UA = /SMART-TV|SmartTV|Tizen|Web0S|webOS|NetCast|BRAVIA|HbbTV|Viera|VIDAA|AFT[A-Z]|Android TV|GoogleTV|Google TV|CrKey|Roku|Xbox|PlayStation|Nintendo|AppleTV|TV Safari/i;
+  var UA = /SMART-TV|SmartTV|Tizen|Web0S|webOS|NetCast|BRAVIA|HbbTV|Viera|VIDAA|AFT[A-Z]|SphereTV|Android TV|GoogleTV|Google TV|CrKey|Roku|Xbox|PlayStation|Nintendo|AppleTV|TV Safari/i;
   // Always automatic: on in TV browsers, off elsewhere. ?tv=1 / ?tv=0 overrides it for that page load only (testing).
   try { localStorage.removeItem('tv-mode'); } catch (e) { /* an old saved setting from the removed switch */ }
   var q = null;
@@ -39,8 +40,20 @@
   var root = document.documentElement;
   root.classList.add('tv');
 
+  // TV pages are laid out for a screen about 1920 wide. Android-based TV browsers (Fire TV's Silk, WebView
+  // wrappers) report a small viewport instead (960x540 at 2x), where the phone layout would show; ask for the
+  // TV width. A browser that ignores the viewport tag keeps its size, so the page's CSS must still cope.
+  var DESIGN_WIDTH = 1920;
+  try {
+    if (window.top === window && innerWidth < 1500 && innerWidth > innerHeight) {
+      var vp = document.querySelector('meta[name="viewport"]');
+      if (!vp) { vp = document.createElement('meta'); vp.name = 'viewport'; (document.head || root).appendChild(vp); }
+      vp.setAttribute('content', 'width=' + DESIGN_WIDTH);
+    }
+  } catch (e) { /* a frame from elsewhere: leave the viewport alone */ }
+
   var css = ''
-    + 'html.tv{--tv-ring:#fff}'
+    + 'html.tv{--tv-ring:#fff;-webkit-text-size-adjust:100%;text-size-adjust:100%}'
     + 'html.tv *:focus{outline:none}'
     + 'html.tv *:focus-visible,html.tv .tv-focus{outline:4px solid var(--tv-ring)!important;outline-offset:3px!important;'
     + 'box-shadow:0 0 0 8px rgba(0,0,0,.55)!important}'

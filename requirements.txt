@@ -1,0 +1,2 @@
+# Pinned from the Python 3.13 interpreter the SphereManga task runs. Everything else is the standard library.
+cryptography==45.0.6
