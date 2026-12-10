@@ -5,8 +5,9 @@ r"""Trust the sphere-auth gateway's X-Sphere-Auth header in a Python site.
     who = identity(request.headers.get("x-sphere-auth"), None, expect_host="west.spherein.space")
     if who and who["sub"] in ALLOWED_GITHUB_IDS: ...treat as signed in...
 
-Always pin the site's own name with expect_host. Without it the request's Host header is
-trusted, which lets a token minted for another site be replayed here with a matching Host.
+expect_host (the site's own name, or a list of its names) is required: without it nobody is
+signed in. The request's Host header is never used to decide which site an assertion is for
+(the second argument is ignored, kept so existing calls read the same).
 
 The header: v2.<base64url(JSON payload)>.<base64url(Ed25519 signature over "v2." + payload)>,
 payload {sub, login, host, amr, iat, exp}. The gateway mints one per request, valid 60 s.
@@ -74,8 +75,10 @@ def is_guest(p):
 def identity(token, host, now=None, guests=False, expect_host=None):
     """The verified payload ({sub, login, host, amr, iat, exp}) or None.
 
-    expect_host: the site's own hostname (or a list of them). When given, the assertion
-    must name one of those and the request's Host header (`host`) is not consulted.
+    expect_host: the site's own hostname (or a list of them), required: without it the
+    answer is always None. The assertion must name one of those. `host` (the request's Host
+    header in old calls) is ignored: whoever sends the request picks that header, so an
+    assertion minted for another site could be replayed here under a matching Host.
     """
     if not isinstance(token, str):
         return None
@@ -91,11 +94,12 @@ def identity(token, host, now=None, guests=False, expect_host=None):
     except Exception:
         return None
     now = time.time() if now is None else now
-    if expect_host:
-        allowed = [_norm(h) for h in ([expect_host] if isinstance(expect_host, str) else expect_host)]
-    else:
-        allowed = [_norm(host)]
-    if not isinstance(p, dict) or not isinstance(p.get("host"), str) or _norm(p["host"]) not in allowed or "" in allowed:
+    if not expect_host:
+        return None
+    allowed = [_norm(h) for h in ([expect_host] if isinstance(expect_host, str) else expect_host)]
+    if not allowed or "" in allowed:
+        return None
+    if not isinstance(p, dict) or not isinstance(p.get("host"), str) or _norm(p["host"]) not in allowed:
         return None
     exp, iat = p.get("exp"), p.get("iat")
     if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (exp, iat)):
