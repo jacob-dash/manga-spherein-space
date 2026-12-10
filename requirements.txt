@@ -1,2 +1,5 @@
-# Pinned from the Python 3.13 interpreter the SphereManga task runs. Everything else is the standard library.
+# Pinned from the Python 3.13 interpreter the Windows task runs (and the image, see Dockerfile).
 cryptography==45.0.6
+# PostgreSQL (sphere_pg.py): psycopg 3 with its bundled libpq, and its pool.
+psycopg[binary]==3.2.13
+psycopg-pool==3.3.4
