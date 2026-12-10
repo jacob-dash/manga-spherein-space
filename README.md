@@ -7,7 +7,7 @@ supplies the titles, covers and your lists. The chapters come from **MangaDex** 
 and the reader is modelled on DoujinVault's.
 
 ```
-browser ─► (Cloudflare ─► cloudflared ─► sphere-auth :8700) ─► MangaViewer 127.0.0.1:8799
+browser ─► (Cloudflare ─► cloudflared ─► sphere-auth gateway) ─► MangaViewer (k3s Service manga:8799)
                                                                ├ AniList GraphQL (type MANGA; your token from NewsMap)
                                                                ├ MangaDex API ─► pages from MangaDex@Home, loaded by the browser
                                                                └ Weeb Central ─► pages from its image hosts, loaded by the browser
@@ -51,43 +51,47 @@ browser ─► (Cloudflare ─► cloudflared ─► sphere-auth :8700) ─► M
 | Pages | `/at-home/server/<chapter>`: the browser loads them from `*.mangadex.network` directly (CORS is open) | the browser loads them directly from its image hosts (no Referer needed) |
 | Good for | fan translations, manhwa/manhua | licensed titles that MangaDex has removed (Frieren, One Piece, …) |
 
-Matches are stored in `sources.json` (14 days). The one with the higher chapter number is the default,
+Matches are stored in PostgreSQL (database `manga`, table `sources`; 14 days). The one with the higher chapter number is the default,
 and the choice is remembered per title. If a source finds no exact match, the page lists its candidates
-so you can pick the right one. A page that fails to load directly is fetched through `/img`, which only
-fetches from hosts those sources pointed at. A MangaDex@Home server that went away gets a fresh one.
+so you can pick the right one (the owner only; a picked title must not link to another AniList entry, and MangaDex
+titles rated pornographic are never read). A page that fails to load directly is fetched through `/img`, which only
+fetches from hosts those sources pointed at (Weeb Central's in table `image_hosts`, dropped after 30 days unseen),
+only over a public address, at most 6 at a time. A MangaDex@Home server that went away gets a fresh one.
 MangaDex calls are paced at 4 requests a second, Weeb Central at 3 a second, AniList at about one a
-second.
+second. A request that would wait more than about 8-10 s for its turn gets a 503 at once instead of queuing,
+not-found answers are kept 5 minutes and failures 20 seconds, and guests get at most 2 of the 4 title lookups.
 
 ## Running
 
 | | |
 | --- | --- |
-| Public | https://manga.spherein.space behind the sphere-auth gateway (`enforce`): sign in at auth.spherein.space; the site trusts the gateway's `X-Sphere-Auth` header, so it needs no GitHub app of its own |
-| Service | scheduled task **SphereManga** (`scripts/install.ps1`): pythonw runs `server.py --port 8799` at logon and every 5 minutes if it is not running, and again a minute after a crash |
-| Tunnel | the shared script in auth-spherein-space: `npm run tunnel-add -- manga.spherein.space` (or `node scripts/tunnel-add.mjs remove manga.spherein.space`; one ingress rule + DNS record; every other hostname is probed before and after, and the ingress is restored if any got worse) |
-| Status | `manga` entry in Nova's `config.json` `services` (status.spherein.space, Nova's repair loop) |
+| Public | https://manga.spherein.space behind the sphere-auth gateway (`enforce`, guests allowed): sign in at auth.spherein.space; the site trusts the gateway's `X-Sphere-Auth` header, so it needs no GitHub app of its own |
+| Service | k3s Deployment `sphere/manga` (2 pods), manifest `sphere-server/k8s/apps/manga/manga.yaml`, deployed with `bash scripts/apply-manga.sh` there (it refuses a tree with uncommitted changes unless `ALLOW_DIRTY=1`). Probes: `/livez` (liveness, process only), `/healthz` (readiness and monitors, includes the database) |
+| Rollback | `cutover-manga.ps1 -Rollback` in sphere-server/k8s starts the Windows copy (task **SphereManga**, made by `scripts/install.ps1 -Force`) |
+| Data | PostgreSQL database `manga` (`sphere_pg.py`); `server.py --import-legacy <dir>` imports an old `sources.json` once |
 
-Restart: stop the pythonw process running this `server.py`, then `schtasks /Run /TN SphereManga`.
-
-
-Python 3.10+, standard library only:
+Python 3.10+ with `requirements.txt` (cryptography for the sphere-auth verifier, psycopg for PostgreSQL):
 
 ```
 python server.py                    # http://127.0.0.1:8799, for https://manga.spherein.space
 python server.py --port 8800 --dry-run   # a test copy that never changes AniList
+SPHERE_PG=off MANGAVIEWER_DATA=<empty dir> python server.py --port 8800   # no database: a JSON file there
 ```
 
 - Requests from loopback with `Host: 127.0.0.1:<port>` (or `localhost:<port>`) and none of the headers
-  Cloudflare or the gateway add (`Cf-*`, `X-Forwarded-*`, `X-Sphere-Auth`) need no sign-in (for tests on
-  this PC). A GET/HEAD with a body, or any chunked request, is refused with 400 and the connection closed.
+  Cloudflare or the gateway add (`Cf-*`, `X-Forwarded-*`, `X-Sphere-Auth`) count as the owner only with the
+  `X-Manga-Token` header (token in `local-token.txt` in the data folder, owner-only ACL; in the cluster the secret
+  `manga-local-token`). Without it they are a guest: browse and read, no AniList. A browser page on another site
+  is refused (foreign `Origin`, or `Sec-Fetch-Site` other than same-origin/none). A GET/HEAD with a body, or any
+  chunked request, is refused with 400 and the connection closed.
 - Through the tunnel the only way in is the sphere-auth gateway: every request needs its v2 `X-Sphere-Auth`
-  assertion, pinned to this site's host and signed for one of NewsMap's `ADMIN_GITHUB_IDS`. There is no
-  sign-in of its own (no GitHub app, no cookies); `/login` only points at the gateway.
-- A sphere-auth **guest link** (`amr: ["guest"]`) can browse and read, but sees AniList as not connected
-  and cannot change progress.
-- `/img` follows no redirects, passes on only JPEG/PNG/WebP/GIF/AVIF (up to 20 MB), and sends a sandbox CSP.
-  The app page's CSP allows its inline script by hash, worked out from `index.html` on every change.
-- The AniList token is NewsMap's `data/anilist.json`, opened with DPAPI as the same Windows user. It
-  never reaches the page, and neither does the AniList account name.
-- State lives in `%LOCALAPPDATA%\MangaViewer\` (`sources.json`, `server.log`), and
-  `MANGAVIEWER_DATA` overrides that folder.
+  assertion, pinned to this site's host and signed for one of the gateway's `allowedGithubIds` (NewsMap's
+  `ADMIN_GITHUB_IDS` only when the gateway's config can't be read). There is no sign-in of its own; `/login` only
+  points at the gateway.
+- A sphere-auth **guest link** (`amr: ["guest"]`) can browse and read the chapters of titles the site lists, but
+  sees AniList as not connected, cannot change progress, cannot pick source titles and cannot force a refresh.
+- `/img` follows no redirects, connects only to public addresses, passes on only JPEG/PNG/WebP/GIF/AVIF (up to
+  20 MB, 8 MB when the source gives no length), and sends a sandbox CSP. The app page's CSP allows its inline
+  script by hash, worked out from `index.html` on every change.
+- The AniList token is NewsMap's `data/anilist.json`, opened with DPAPI as the same Windows user (in the cluster the
+  secret `manga-anilist`). It never reaches the page, and neither does the AniList account name.

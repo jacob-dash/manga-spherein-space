@@ -17,13 +17,14 @@ Reading the last page of a chapter moves the AniList progress up (never down),
 with the AniList account connected in NewsMap (its DPAPI-sealed data/anilist.json),
 as AnimeViewer does for anime.
 
-It listens on loopback only. A Cloudflare Tunnel rule puts it on https://<hostname>
-behind the sphere-auth gateway; there every request needs the gateway's v2
-X-Sphere-Auth assertion for this host, signed for one of NewsMap's ADMIN_GITHUB_IDS.
-It has no sign-in of its own. Requests made on this PC itself, not through the
-tunnel, need no sign-in.
+It runs in the sphere k3s cluster (two pods, data in PostgreSQL through sphere_pg.py); the Windows copy on
+127.0.0.1:8799 is the rollback. Either way the sphere-auth gateway is the only way in from outside: every request
+needs its v2 X-Sphere-Auth assertion for this host, for one of the gateway's allowedGithubIds. It has no sign-in
+of its own. Requests made on this PC itself (loopback, or a pod through `sk port-forward`) count as the owner only
+with the X-Manga-Token header; without it they are treated like a guest link.
 
-Python 3.10+, standard library only:  python server.py [--port 8799] [--dry-run]
+Python 3.10+, with cryptography (the sphere-auth verifier) and psycopg (requirements.txt):
+    python server.py [--port 8799] [--dry-run] [--import-legacy DIR]
 """
 import argparse
 import base64
@@ -34,8 +35,10 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -71,6 +74,7 @@ def _console(stream):
 class _RotatingLog:
     """server.log, moved aside to server.log.1 whenever it passes 2 MB (at start and while running)."""
     LIMIT = 2_000_000
+    on_reopen = None   # set by watch_for_stalls: re-arms faulthandler on the new file at once
 
     def __init__(self, path):
         self.path, self.lock = path, threading.RLock()
@@ -93,6 +97,8 @@ class _RotatingLog:
                         except OSError:
                             pass
                         self.f = open(self.path, "a", buffering=1, encoding="utf-8")
+                        if _RotatingLog.on_reopen:
+                            _RotatingLog.on_reopen()
                 except (OSError, ValueError):
                     pass
             return n
@@ -112,11 +118,14 @@ class _RotatingLog:
 
 
 # No console (pythonw, or started detached with output thrown away): keep a log, moved aside past 2 MB.
-if not (_console(sys.stdout) and _console(sys.stderr)):
+# In a container (SPHERE_LOG_STDOUT=1) the output stays on stdout for the cluster's log.
+if not (_console(sys.stdout) and _console(sys.stderr)) and not os.environ.get("SPHERE_LOG_STDOUT"):
     sys.stdout = sys.stderr = _RotatingLog(STATE / "server.log")
 
 sys.path.insert(0, str(ROOT))
 from sphere_auth import identity as sphere_identity  # noqa: E402
+from sphere_kit import health, write_json  # noqa: E402
+import sphere_pg  # noqa: E402
 
 WEB = ROOT / "web"
 OPEN = {   # served without a session
@@ -152,6 +161,13 @@ class Problem(Exception):
     def __init__(self, status, text):
         super().__init__(text)
         self.status, self.text = status, text
+
+
+class Busy(Problem):
+    """Too many requests already waiting for a source: answered at once instead of queued (never cached)."""
+
+    def __init__(self, text="Busy right now. Try again in a moment."):
+        super().__init__(503, text)
 
 
 class Upstream(Exception):
@@ -215,12 +231,16 @@ class _SharedTLS(urllib.request.HTTPSHandler):
 
     shared = None
 
-    def https_open(self, req):
+    @staticmethod
+    def context():
         if _SharedTLS.shared is None:
             context = ssl.create_default_context()
             context.set_alpn_protocols(["http/1.1"])
             _SharedTLS.shared = context
-        return self.do_open(http.client.HTTPSConnection, req, context=_SharedTLS.shared)
+        return _SharedTLS.shared
+
+    def https_open(self, req):
+        return self.do_open(http.client.HTTPSConnection, req, context=self.context())
 
 
 same_host_opener = urllib.request.build_opener(_SameHostRedirect, _SharedTLS)
@@ -237,65 +257,113 @@ def fetch_json(url, params=None, **kw):
 
 
 class Pace:
-    """At most `per_second` requests to one site, spread out (MangaDex allows ~5/s per IP)."""
+    """At most `per_second` requests to one site, spread out (MangaDex allows ~5/s per IP). A request that would
+    wait longer than `limit` seconds for its turn is refused (Busy, 503) instead of queued: a flood of distinct
+    searches must not put everyone else's requests minutes behind, each holding a thread."""
 
-    def __init__(self, per_second):
-        self.gap, self.lock, self.next = 1 / per_second, threading.Lock(), 0.0
+    def __init__(self, per_second, limit=8.0):
+        self.gap, self.limit, self.lock, self.next = 1 / per_second, limit, threading.Lock(), 0.0
 
     def wait(self):
         with self.lock:
             now = time.monotonic()
             at = max(now, self.next)
+            if at - now > self.limit:
+                raise Busy()
             self.next = at + self.gap
         if at > now:
             time.sleep(at - now)
 
 
+NOT_FOUND_KEEP = 300   # a title or chapter a source says does not exist is not asked for again for this long
+FAILURE_KEEP = 20      # nor is a source that just failed, by everyone waiting on the same key
+
+
 class TTLCache:
-    """key -> value for a while. Requests for the same missing key at the same time wait for one answer."""
+    """key -> value for a while. Requests for the same missing key at the same time wait for one answer, and a
+    not-found or failed answer is kept briefly too, so the waiters (and repeats) don't each ask the source again.
 
-    def __init__(self, size=1000):
+    `max_weight` with `weigh(value)` bounds the entries by their size (chapter lists), not only their number."""
+
+    def __init__(self, size=1000, max_weight=None, weigh=None):
         self.size, self.data, self.lock, self.pending, self.swept = size, {}, threading.Lock(), {}, 0.0
+        self.max_weight, self.weigh, self.weight = max_weight, weigh, 0
 
-    def get(self, key, seconds, make, force=False):
-        if not force and (hit := self.fresh(key, seconds)):
-            return hit[1]
+    def get(self, key, seconds, make, force=False, ttl_of=None):
+        """`ttl_of(value)`, when given, picks how long this particular value is kept."""
+        if not force and (hit := self.fresh(key)):
+            return self._value(hit)
         with self.lock:
             gate = self.pending.setdefault(key, threading.Lock())
         try:
             with gate:
-                if not force and (hit := self.fresh(key, seconds)):
-                    return hit[1]
-                value = make()
-                self.put(key, value, seconds)
+                if not force and (hit := self.fresh(key)):
+                    return self._value(hit)
+                try:
+                    value = make()
+                except Busy:
+                    raise
+                except Problem as e:
+                    if e.status == 404:
+                        self.put(key, None, NOT_FOUND_KEEP, error=(Problem, (e.status, e.text)))
+                    raise
+                except Upstream as e:
+                    self.put(key, None, FAILURE_KEEP, error=(Upstream, (str(e),)))
+                    raise
+                self.put(key, value, ttl_of(value) if ttl_of else seconds)
                 return value
         finally:
             with self.lock:
                 if self.pending.get(key) is gate:
                     del self.pending[key]
 
-    def fresh(self, key, seconds):
-        hit = self.data.get(key)
-        return hit if hit and time.time() - hit[0] < seconds else None
+    @staticmethod
+    def _value(hit):
+        if hit[4]:   # a kept failure: raised anew each time (re-raising one instance would grow its traceback)
+            kind, args = hit[4]
+            raise kind(*args)
+        return hit[1]
 
-    def put(self, key, value, seconds=3600):
+    def fresh(self, key):
+        hit = self.data.get(key)
+        return hit if hit and time.time() - hit[0] < hit[2] else None
+
+    def _drop(self, key):   # with the lock held
+        old = self.data.pop(key, None)
+        if old:
+            self.weight -= old[3]
+
+    def put(self, key, value, seconds=3600, error=None):
+        w = self.weigh(value) if self.weigh and error is None else 1
         with self.lock:
             now = time.time()
             if now - self.swept > 60:   # entries past their own lifetime are never served again: they go
                 self.swept = now
                 for k in [k for k, v in self.data.items() if now - v[0] > v[2]]:
-                    del self.data[k]
+                    self._drop(k)
+            self._drop(key)
             if len(self.data) >= self.size:   # the older half goes
                 for k in sorted(self.data, key=lambda k: self.data[k][0])[: self.size // 2]:
-                    del self.data[k]
-            self.data[key] = (time.time(), value, seconds)
+                    self._drop(k)
+            self.data[key] = (now, value, seconds, w, error)
+            self.weight += w
+            while self.max_weight and self.weight > self.max_weight and len(self.data) > 1:
+                self._drop(min((k for k in self.data if k != key), key=lambda k: self.data[k][0]))
 
     def drop(self, *keys):
-        for k in keys:
-            self.data.pop(k, None)
+        with self.lock:
+            for k in keys:
+                self._drop(k)
 
 
 cache = TTLCache()
+# Chapter lists are the big answers (a long series is ~1000 rows, roughly 1 MB in memory), so they get their own
+# caches bounded by row count: the raw lists by source id (titles that share a source share one copy), and the
+# per-title answers (which point at those same lists). Together they stay well inside the pod's memory limit.
+LIST_ROWS_MAX = 25_000
+list_cache = TTLCache(size=200, max_weight=LIST_ROWS_MAX, weigh=len)
+chapter_cache = TTLCache(size=300, max_weight=LIST_ROWS_MAX,
+                         weigh=lambda v: 1 + sum(len(s["chapters"]) for s in v["sources"].values()))
 
 
 class WatchedFile:
@@ -319,73 +387,21 @@ class WatchedFile:
                 try:
                     self.value = self.parse(self.path.read_bytes())
                 except (OSError, ValueError, TypeError) as e:
-                    log(f"[files] cannot read {self.path.name}: {type(e).__name__}")
-                    self.value = self.default
+                    # Keep the last good contents (a file caught half-written, or a bad hand edit, must not lock
+                    # everyone out); it is read again as soon as it changes.
+                    log(f"[files] cannot read {self.path.name}: {type(e).__name__}; keeping what was read before")
                 self.stamp = (st.st_mtime_ns, st.st_size)
             return self.value
 
 
-class JsonStore:
-    """A small dict kept in a JSON file in the data folder."""
-
-    def __init__(self, name):
-        self.file, self.lock = STATE / name, threading.Lock()
-        self.data = load_json_dict(self.file)
-
-    def get(self, key, default=None):
-        return self.data.get(key, default)
-
-    def update(self, key, **values):
-        with self.lock:
-            entry = dict(self.data.get(key) or {})
-            entry.update(values)
-            self.data[key] = entry
-            try:
-                save_json(self.file, self.data)
-            except OSError as e:
-                log(f"[files] cannot save {self.file.name}: {type(e).__name__}")
-            return entry
-
-
-def load_json_dict(file):
-    """The dict saved in `file`, or {} when there is none. A file that does not parse is kept aside
-    (<name>.bad-<time>) and logged, so starting empty never overwrites what was in it."""
-    try:
-        raw = file.read_bytes()
-    except FileNotFoundError:
-        return {}
-    except OSError as e:
-        log(f"[files] cannot read {file.name}: {type(e).__name__}; starting empty")
-        return {}
-    try:
-        data = json.loads(raw.decode("utf-8-sig"))
-        if isinstance(data, dict):
-            return data
-        problem = "not a JSON object"
-    except ValueError:
-        problem = "not valid JSON"
-    bad = file.with_name(f"{file.name}.bad-{time.strftime('%Y%m%d-%H%M%S')}")
-    try:
-        file.replace(bad)
-        log(f"[files] {file.name} was {problem}: kept as {bad.name}, starting empty")
-    except OSError as e:
-        log(f"[files] {file.name} was {problem} and could not be kept aside ({type(e).__name__}); starting empty")
-    return {}
-
-
-def save_json(file, data):
-    """Written whole to a temp file, flushed to disk, then swapped in."""
-    tmp = file.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(json.dumps(data, separators=(",", ":")))
-        f.flush()
-        os.fsync(f.fileno())
-    tmp.replace(file)
+save_json = write_json   # unique temp file, fsync, rename (retried while Windows holds the target)
 
 
 # ------------------------------------------------------------- sign-in ----
 # There is no sign-in here: the sphere-auth gateway signs people in (GitHub + security key) and
-# vouches for them in X-Sphere-Auth. The GitHub account ids let in are NewsMap's ADMIN_GITHUB_IDS.
+# vouches for them in X-Sphere-Auth. The GitHub account ids let in are the gateway's own owner list
+# (allowedGithubIds in auth-spherein-space/sphere.config.json); NewsMap's ADMIN_GITHUB_IDS only when that
+# file can't be read.
 
 def _newsmap_dir():
     if os.environ.get("NEWSMAP_DIR"):
@@ -397,18 +413,29 @@ def _newsmap_dir():
 
 
 NEWSMAP_ENV = _newsmap_dir() / ".env"
+SPHERE_CONFIG = Path(os.environ.get("SPHERE_AUTH_DIR") or next(
+    (d for d in (ROOT.parent / "auth-spherein-space", Path.home() / "Desktop" / "Infrastructure" / "auth-spherein-space")
+     if (d / "sphere.config.json").is_file()), ROOT.parent / "auth-spherein-space")) / "sphere.config.json"
 
 
 def parse_env(raw):
-    found = {}
+    """Only ADMIN_GITHUB_IDS from NewsMap's .env: the rest of that file (its secrets) is never kept here."""
     for line in raw.decode("utf-8", "replace").splitlines():
         name, sep, value = line.strip().partition("=")
-        if sep and not name.startswith("#"):
-            found[name.strip()] = value.strip().strip('"').strip("'")
-    return found
+        if sep and name.strip() == "ADMIN_GITHUB_IDS":
+            return {"ADMIN_GITHUB_IDS": value.strip().strip('"').strip("'")}
+    return {}
+
+
+def parse_object(raw):
+    data = json.loads(raw.decode("utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("not an object")
+    return data
 
 
 newsmap_env = WatchedFile(NEWSMAP_ENV, parse_env, {})
+sphere_config = WatchedFile(SPHERE_CONFIG, parse_object, {})
 
 
 class Gate:
@@ -416,11 +443,15 @@ class Gate:
         self._ids, self._ids_from = frozenset(), None
 
     def allowed_ids(self):
-        """NewsMap's ADMIN_GITHUB_IDS, re-read when its .env changes, so editing it needs no restart."""
-        env = newsmap_env.get()
-        if self._ids_from is not env:
-            ids = env.get("ADMIN_GITHUB_IDS", "").replace(" ", "").split(",")
-            self._ids, self._ids_from = frozenset(i for i in ids if i.isascii() and i.isdigit()), env
+        """The gateway's allowedGithubIds (NewsMap's ADMIN_GITHUB_IDS only when the gateway's config can't be read),
+        re-read when the file changes, so editing it needs no restart."""
+        config, env = sphere_config.get(), newsmap_env.get()
+        if self._ids_from is None or self._ids_from[0] is not config or self._ids_from[1] is not env:
+            ids = config.get("allowedGithubIds")
+            if not isinstance(ids, list):
+                ids = env.get("ADMIN_GITHUB_IDS", "").replace(" ", "").split(",")
+            ids = (str(i) for i in ids)
+            self._ids, self._ids_from = frozenset(i for i in ids if i.isascii() and i.isdigit()), (config, env)
         return self._ids
 
     def sphere(self, token, hostname):
@@ -441,7 +472,7 @@ class Gate:
 # light novels are left out (there are no manga chapters to read for them).
 
 ANILIST = "https://graphql.anilist.co"
-anilist_pace = Pace(1.2)
+anilist_pace = Pace(1.2, limit=10)
 
 MEDIA = """id idMal isAdult title { romaji english native } synonyms format chapters volumes status
   startDate { year } popularity averageScore genres description(asHtml: false) countryOfOrigin siteUrl
@@ -463,6 +494,8 @@ def anilist(query, variables, token=None):
         data = json.loads(body)
     except ValueError:
         raise Upstream(f"AniList answered {status}") from None
+    if not isinstance(data, dict):
+        raise Upstream(f"AniList answered {status} with no object")
     # A refused request (429 rate limit and the like) still carries "data" with every field null:
     # treat any error status as a failure, or callers would trip over the nulls.
     if data.get("errors") and (status >= 400 or not data.get("data")):
@@ -471,6 +504,8 @@ def anilist(query, variables, token=None):
         raise Upstream(f"AniList: {str(data['errors'][0].get('message'))[:120]}")
     if status >= 400 and not data.get("data"):
         raise Upstream(f"AniList answered {status}")
+    if not isinstance(data.get("data"), dict):
+        raise Upstream("AniList sent no data")
     return data["data"]
 
 
@@ -580,7 +615,9 @@ def media_batch(ids):
 # Windows DPAPI for this Windows account, which this server runs as too). The
 # token never leaves this process; the account's name is never sent to the page.
 
-ANILIST_FILE = NEWSMAP_ENV.parent / "data" / "anilist.json"
+# In the cluster the same account comes as plain JSON from the secret manga-anilist (MANGAVIEWER_ANILIST_FILE),
+# written there by the cutover script (scripts/cutover-manga.ps1 in sphere-server/k8s).
+ANILIST_FILE = Path(os.environ.get("MANGAVIEWER_ANILIST_FILE") or NEWSMAP_ENV.parent / "data" / "anilist.json")
 account_cache = {"mtime": None, "account": None}
 
 
@@ -618,7 +655,7 @@ def anilist_account():
             log(f"[anilist] cannot read NewsMap's AniList account: {type(e).__name__}")
         account_cache.update(mtime=mtime, account=account)
     account = account_cache["account"]
-    if account and account.get("expiresAt"):
+    if account and isinstance(account.get("expiresAt"), str):
         try:
             if datetime.fromisoformat(account["expiresAt"].replace("Z", "+00:00")).timestamp() < time.time():
                 return None
@@ -640,7 +677,8 @@ def reading(force=False):
     if not account:
         return {"connected": False, "entries": []}
     data = cache.get(("reading", account["user"]["id"]), 300, lambda: _reading(account), force)
-    entries = [{**e, "latest": (sources.get(str(e["id"])) or {}).get("latest")} for e in data["entries"]]
+    latest = latest_of(data["entries"])
+    entries = [{**e, "latest": latest.get(str(e["id"]))} for e in data["entries"]]
     warm_later([e for e in entries if e["mediaStatus"] != "NOT_YET_RELEASED"])
     return {"connected": True, "entries": entries}
 
@@ -671,8 +709,9 @@ def all_lists(force=False):
     if not account:
         return {"connected": False, "lists": {s: [] for s in LIST_STATUSES}}
     data = cache.get(("lists", account["user"]["id"]), 300, lambda: _all_lists(account), force)
+    latest = latest_of(data["lists"]["CURRENT"])
     for e in data["lists"]["CURRENT"]:
-        e["latest"] = (sources.get(str(e["id"])) or {}).get("latest")
+        e["latest"] = latest.get(str(e["id"]))
     return data
 
 
@@ -697,10 +736,13 @@ def _all_lists(account):
     return {"connected": True, "lists": out}
 
 
+CHAPTER_SLACK = 50   # the sources' latest chapter can lag a little behind the one being read (another source)
+
+
 def mark_read(media_id, chapter):
     """Move AniList progress up to this chapter (never down). Planned, paused or dropped titles become
     Reading; reaching the last chapter of a finished title makes it Completed."""
-    if not isinstance(chapter, int) or not 0 < chapter <= 100000:
+    if not isinstance(chapter, int) or isinstance(chapter, bool) or not 0 < chapter <= 100000:
         raise Problem(400, "Invalid chapter")
     q = "query ($m: Int) { Media(id: $m, type: MANGA) { chapters status mediaListEntry { status progress } } }"
     media = anilist_as_user(q, {"m": media_id}).get("Media")
@@ -711,6 +753,19 @@ def mark_read(media_id, chapter):
     if progress >= chapter:
         return {"progress": progress, "status": current, "changed": False}
     total = media.get("chapters")
+    if isinstance(total, int) and total > 0:
+        # A source can number an extra (epilogue, special) past AniList's count: progress stops at the count.
+        chapter = min(chapter, total)
+        if progress >= chapter:
+            return {"progress": progress, "status": current, "changed": False}
+    else:
+        # No count yet (still releasing): no further than a little past the latest chapter a source listed.
+        try:
+            latest = chapter_number(((sources.get(str(media_id)) or {}).get("latest") or {}).get("n"))
+        except Problem:
+            latest = None
+        if latest is not None and chapter > latest + CHAPTER_SLACK:
+            raise Problem(400, "That chapter is past the latest one the sources list.")
     if total and chapter >= total and media.get("status") in ("FINISHED", "CANCELLED"):
         status = "COMPLETED"
     elif current == "REPEATING":
@@ -729,10 +784,18 @@ def mark_read(media_id, chapter):
 
 
 # ------------------------------------------------------------ sources ----
-# Which MangaDex / Weeb Central title an AniList id is, kept on disk
-# (sources.json: {al id: {md, wc, at, latest}}).
+# Which MangaDex / Weeb Central title an AniList id is, kept in PostgreSQL
+# (table sources: al id -> {md, wc, md_at, wc_at, pick, latest}; sources.json before 2026-12-09).
 
-sources = JsonStore("sources.json")
+DB = sphere_pg.Db("manga", ROOT, [sphere_pg.kv_table_sql("sources"), sphere_pg.kv_table_sql("image_hosts")],
+                  lambda text: Problem(503, text), log, STATE)
+sources = sphere_pg.KV(DB, "sources", "sources.json")
+
+
+def latest_of(entries):
+    """{al id: latest} for these entries, in one query."""
+    found = sources.get_many([str(e["id"]) for e in entries])
+    return {k: (v or {}).get("latest") for k, v in found.items()}
 MATCH_KEEP = 14 * 86400
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 ULID = re.compile(r"[0-9A-HJKMNP-TV-Z]{26}")
@@ -805,12 +868,16 @@ def md_match(al_id, titles):
 
 
 def md_chapters(manga_id):
+    return list_cache.get(("md", manga_id), 600, lambda: _md_chapters(manga_id))
+
+
+def _md_chapters(manga_id):
     """English chapters MangaDex itself hosts, one per chapter number (the group with the most chapters wins a tie)."""
     raw, offset, total = [], 0, None
     while total is None or offset < min(total, 5000):
         data = md_get(f"/manga/{manga_id}/feed", {
             "translatedLanguage[]": ["en"], "limit": 500, "offset": offset, "order[chapter]": "asc",
-            "includes[]": ["scanlation_group"], "contentRating[]": MD_RATINGS + ["pornographic"],
+            "includes[]": ["scanlation_group"], "contentRating[]": MD_RATINGS,
             "includeExternalUrl": 0, "includeFuturePublishAt": 0, "includeEmptyPages": 0})
         raw += data.get("data") or []
         total, offset = data.get("total") or 0, offset + 500
@@ -866,7 +933,51 @@ def md_updates():
 # ---- Weeb Central ----
 WEEB = "https://weebcentral.com"
 wc_pace = Pace(3)
-wc_image_hosts = set()   # hosts a Weeb Central chapter pointed at: the only ones /img fetches for it
+class SharedHosts:
+    """Hosts a Weeb Central chapter pointed at: the only ones /img fetches for it. Kept in PostgreSQL too (table
+    image_hosts, {"at": unix time}), so the copy that serves /img knows a host another copy's /api/pages saw.
+    A host not seen in a chapter for HOST_KEEP is no longer allowed, and a miss is remembered for a minute, so
+    made-up hosts in /img cost no database query each."""
+
+    HOST_KEEP = 30 * 86400
+    REFRESH = 86400   # how often a host still in use has its time written again
+    MISS_KEEP = 60
+
+    def __init__(self):
+        self.known, self.miss, self.kv = {}, {}, sphere_pg.KV(DB, "image_hosts")
+
+    def add(self, host):
+        now = time.time()
+        if not plain_host(host) or now - self.known.get(host, 0) < self.REFRESH:
+            return
+        self.known[host] = now
+        self.miss.pop(host, None)
+        try:
+            self.kv.put(host, {"at": int(now)})
+        except Problem:
+            pass
+
+    def __contains__(self, host):
+        now = time.time()
+        if now - self.known.get(host, 0) < self.HOST_KEEP:
+            return True
+        if not host or now - self.miss.get(host, 0) < self.MISS_KEEP:
+            return False
+        try:
+            row = self.kv.get(host)
+        except Problem:
+            return False   # no database: not cached as a miss, asked again next time
+        at = row.get("at") if isinstance(row, dict) else None
+        if isinstance(at, (int, float)) and now - at < self.HOST_KEEP:
+            self.known[host] = at
+            return True
+        if len(self.miss) > 2000:
+            self.miss.clear()
+        self.miss[host] = now
+        return False
+
+
+wc_image_hosts = SharedHosts()
 WC_SERIES = re.compile(r'href="https://weebcentral\.com/series/([0-9A-Z]{26})/([^"/]*)"')
 
 
@@ -921,6 +1032,10 @@ WC_ROW = re.compile(r'<a href="https://weebcentral\.com/chapters/([0-9A-Z]{26})"
 
 
 def wc_chapters(series_id):
+    return list_cache.get(("wc", series_id), 600, lambda: _wc_chapters(series_id))
+
+
+def _wc_chapters(series_id):
     html = wc_get(f"/series/{series_id}/full-chapter-list")
     rows = []
     for m in WC_ROW.finditer(html.replace('href="/chapters/', 'href="https://weebcentral.com/chapters/')):
@@ -942,11 +1057,28 @@ def wc_pages(chapter_id):
     if not pages:
         raise Upstream("Weeb Central gave no pages")
     for u in pages:
-        wc_image_hosts.add(urlsplit(u).netloc.lower())
+        wc_image_hosts.add((urlsplit(u).hostname or "").lower())
     return {"pages": pages, "thumbs": pages, "expires": int(time.time()) + 3600}
 
 
 # ---- both ----
+
+def check_pick(kind, al_id, pick):
+    """A title chosen by hand must not be one that belongs to another AniList entry, nor (MangaDex) one rated
+    pornographic: the pick only says which source title this AniList id is, it is no way around those rules."""
+    def make():
+        if kind == "md":
+            a = (md_get(f"/manga/{pick}").get("data") or {}).get("attributes") or {}
+            if a.get("contentRating") not in MD_RATINGS:
+                raise Problem(404, "That MangaDex title cannot be read here.")
+            linked = str((a.get("links") or {}).get("al") or "")
+        else:
+            linked = wc_series_anilist(pick)
+        if linked and linked != str(al_id):
+            raise Problem(404, "That title belongs to another AniList entry.")
+        return True
+    return cache.get(("pick", kind, pick, al_id), 86400, make)
+
 
 def resolve(kind, al_id, titles, pick):
     """{match, candidates, chapters, error} for one source."""
@@ -955,6 +1087,7 @@ def resolve(kind, al_id, titles, pick):
     out = {"match": None, "candidates": [], "chapters": [], "error": None}
     try:
         if pick:
+            check_pick(kind, al_id, pick)
             match = {"id": pick, "title": "", "picked": True}
         elif stored.get(kind) and time.time() - stored.get(f"{kind}_at", 0) < MATCH_KEEP:
             match = stored[kind]   # a title not found is looked for again next time (with its candidates to pick from)
@@ -962,7 +1095,7 @@ def resolve(kind, al_id, titles, pick):
             match, out["candidates"] = (md_match if kind == "md" else wc_match)(al_id, titles)
             if match:
                 match = {k: match[k] for k in ("id", "title") if k in match} | ({"slug": match["slug"]} if match.get("slug") else {})
-            sources.update(key, **{kind: match, f"{kind}_at": time.time()})
+            sources.update(key, **{kind: match, f"{kind}_at": int(time.time())})
         out["match"] = match
         if match:
             out["chapters"] = md_chapters(match["id"]) if kind == "md" else wc_chapters(match["id"])
@@ -976,26 +1109,45 @@ def resolve(kind, al_id, titles, pick):
     return out
 
 
-# At most this many titles are looked up at the sources at once; more fail fast rather than queue up.
+# At most this many titles are looked up at the sources at once; more fail fast rather than queue up. Guests (and
+# the background warmer) get only part of them, so the owner can always open a title.
 lookup_slots = threading.BoundedSemaphore(4)
+guest_slots = threading.BoundedSemaphore(2)
+SOURCE_ERROR_KEEP = 30   # an answer where a source failed is kept this long, not the full 10 minutes
 
 
-def chapters(al_id, titles, picks, force=False):
+def chapters(al_id, titles, picks, force=False, guest=False):
     def make():
-        if not lookup_slots.acquire(blocking=False):
-            raise Problem(503, "Busy looking up other titles. Try again in a moment.")
+        if guest and not guest_slots.acquire(blocking=False):
+            raise Busy("Busy looking up other titles. Try again in a moment.")
         try:
-            futures = {k: source_pool.submit(resolve, k, al_id, titles, picks.get(k)) for k in ("md", "wc")}
-            found = {k: f.result() for k, f in futures.items()}
+            if not lookup_slots.acquire(blocking=False):
+                raise Busy("Busy looking up other titles. Try again in a moment.")
+            try:
+                futures = {k: source_pool.submit(resolve, k, al_id, titles, picks.get(k)) for k in ("md", "wc")}
+                found = {k: f.result() for k, f in futures.items()}
+            finally:
+                lookup_slots.release()
         finally:
-            lookup_slots.release()
+            if guest:
+                guest_slots.release()
         top = {k: max((c["n"] for c in v["chapters"] if c["n"] is not None), default=-1) for k, v in found.items()}
         prefer = "md" if found["md"]["chapters"] and top["md"] >= top["wc"] else "wc" if found["wc"]["chapters"] else "md"
         latest = max(top.values())
         if latest >= 0 and not any(picks.values()):
             sources.update(str(al_id), latest={"n": label_of(latest), "src": "md" if top["md"] >= top["wc"] else "wc", "at": int(time.time())})
         return {"sources": found, "prefer": prefer}
-    return cache.get(("chapters", al_id, picks.get("md"), picks.get("wc")), 600, make, force)
+    return chapter_cache.get(("chapters", al_id, picks.get("md"), picks.get("wc")), 600, make, force,
+                             ttl_of=lambda v: SOURCE_ERROR_KEEP if any(s["error"] for s in v["sources"].values()) else 600)
+
+
+def chapter_of_title(al_id, kind, chapter_id, guest):
+    """True when this chapter is in the title's own chapter list (no picks): how a guest's /api/pages is bound to
+    titles the site would show, instead of any chapter id at either source."""
+    m = info(al_id)
+    titles = [t for t in dict.fromkeys([m["romaji"], m["english"], m["title"]]) if t][:3]
+    found = chapters(al_id, titles, {}, guest=guest)["sources"].get(kind) or {}
+    return any(c["id"] == chapter_id for c in found.get("chapters") or [])
 
 
 def pages(kind, chapter_id, saver=False, force=False):
@@ -1016,8 +1168,9 @@ WARM_EVERY = 6 * 3600
 
 
 def warm_later(entries):
+    known = latest_of(entries[:40])
     for e in entries[:40]:
-        latest = (sources.get(str(e["id"])) or {}).get("latest") or {}
+        latest = known.get(str(e["id"])) or {}
         if e["id"] in warming or time.time() - latest.get("at", 0) < WARM_EVERY:
             continue
         warming.add(e["id"])
@@ -1027,7 +1180,7 @@ def warm_later(entries):
 
 def _warm(al_id, titles):
     try:
-        chapters(al_id, titles, {}, force=True)
+        chapters(al_id, titles, {}, force=True, guest=True)   # the guests' share: never in the owner's way
     except Exception as ex:   # a background nicety: never worth more than a log line
         log(f"[warm] {al_id}: {type(ex).__name__}")
     finally:
@@ -1036,7 +1189,18 @@ def _warm(al_id, titles):
 
 # --------------------------------------------------------- image relay ----
 
-RELAY_HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+RELAY_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def plain_host(host):
+    """A plain public-looking DNS name (dots, letters at the end): no IP literal, no single label like localhost."""
+    if not RELAY_HOST.fullmatch(host or ""):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        return True
 
 
 def relay_allowed(url):
@@ -1047,7 +1211,7 @@ def relay_allowed(url):
     except ValueError:
         return False
     # A plain DNS name only: no percent-escapes or other characters http.client would read differently.
-    if parts.scheme != "https" or parts.username is not None or not RELAY_HOST.fullmatch(host):
+    if parts.scheme != "https" or parts.username is not None or not plain_host(host):
         return False
     return host.endswith(".mangadex.network") or host == "uploads.mangadex.org" or host in wc_image_hosts
 
@@ -1059,7 +1223,34 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None   # urllib then raises HTTPError for the 3xx
 
 
-relay_opener = urllib.request.build_opener(_NoRedirect, _SharedTLS)
+class _PublicHTTPSConnection(http.client.HTTPSConnection):
+    """Connects only to a public address of the host (never this PC, the LAN or the cluster), and to the very address
+    it checked, so a name that changes its answer between the check and the connection (DNS rebinding) gains nothing.
+    The certificate is still checked against the host name."""
+
+    def connect(self):
+        found = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+        public = [f[4] for f in found if ipaddress.ip_address(f[4][0].split("%")[0]).is_global]
+        if not public:
+            raise OSError(f"{self.host} has no public address")
+        sock = socket.create_connection(public[0][:2], self.timeout, self.source_address)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
+
+
+class _RelayTLS(_SharedTLS):
+    def https_open(self, req):
+        return self.do_open(_PublicHTTPSConnection, req, context=self.context())
+
+
+relay_opener = urllib.request.build_opener(_NoRedirect, _RelayTLS)
+# Relayed images at once, and the largest one read whole (one sent without a length); 6 x 8 MB stays far inside the
+# pod's memory limit. Images with a length are passed on in pieces and may be up to IMAGE_MAX.
+relay_slots = threading.BoundedSemaphore(6)
+RELAY_BUFFER_MAX = 8_000_000
 
 
 # -------------------------------------------------------------- server ----
@@ -1096,6 +1287,7 @@ def safe_next(value):
     return value
 
 
+LOCATION_SAFE = "/?&=%#:@!$'()*+,;~-._"   # kept as they are in a redirect target; anything else is %-escaped
 APP_PATHS = re.compile(r"^/(?:search|browse|library|manga/\d{1,9}(?:/(?:md|wc)/[\w-]{1,40})?)?/?$")
 
 # Text answers (pages, scripts, JSON) go out gzipped to whoever accepts it: the tunnel carries a quarter of the bytes.
@@ -1163,6 +1355,42 @@ class Server(ThreadingHTTPServer):
 
 # Headers that only a request through the tunnel carries (Cloudflare's, and the gateway's X-Forwarded-*).
 LOCAL_NEVER = ("Cf-Connecting-IP", "Cf-Ray", "Cf-Visitor", "X-Forwarded-For", "X-Forwarded-Host", "X-Sphere-Auth")
+# A program on this PC that changes something over loopback (POST) also sends this header with the token in
+# <data>\local-token.txt (made once, readable only by this account), as music does with X-Music-Token.
+LOCAL_TOKEN_HEADER = "X-Manga-Token"
+# In the cluster the same token comes from the secret manga-local-token (MANGAVIEWER_LOCAL_TOKEN_FILE), for
+# programs that reach the pod through `sk port-forward` (which arrives on the pod's loopback).
+LOCAL_TOKEN_FILE = Path(os.environ.get("MANGAVIEWER_LOCAL_TOKEN_FILE") or STATE / "local-token.txt")
+
+
+def owner_only(path):
+    """Only this account may read the file: no inherited access (other accounts on this PC, sandbox users)."""
+    if os.name == "nt":
+        if not os.environ.get("USERNAME"):
+            raise RuntimeError(f"cannot restrict {path.name}: USERNAME is not set")
+        done = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{os.environ['USERNAME']}:F"],
+                              capture_output=True, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if done.returncode != 0:   # never write the secret into a file others may still read
+            raise RuntimeError(f"cannot restrict {path.name}: icacls exited {done.returncode}")
+    else:
+        os.chmod(path, 0o600)
+
+
+def local_token():
+    try:
+        s = LOCAL_TOKEN_FILE.read_text("ascii").strip()
+        if len(s) >= 32 and all(c in "0123456789abcdef" for c in s):
+            return s
+    except (OSError, ValueError):
+        pass
+    s = secrets.token_hex(32)
+    LOCAL_TOKEN_FILE.write_bytes(b"")   # restrict it before the secret goes in
+    owner_only(LOCAL_TOKEN_FILE)
+    LOCAL_TOKEN_FILE.write_text(s, "ascii")
+    return s
+
+
+LOCAL_TOKEN = local_token()
 
 
 def digits(value, longest=9):
@@ -1234,13 +1462,29 @@ class Handler(BaseHTTPRequestHandler):
             loopback = ipaddress.ip_address(self.client_address[0]).is_loopback
         except ValueError:
             loopback = False
-        return (loopback and self.headers.get("Host", "").lower() in self.server.local_hosts
-                and not any(self.headers.get(h) for h in LOCAL_NEVER))
+        host = self.headers.get("Host", "").lower()
+        return (loopback and host in self.server.local_hosts
+                and not any(self.headers.get(h) for h in LOCAL_NEVER) and self.not_another_site(host))
+
+    def not_another_site(self, host):
+        """Not a page on another site making the owner's browser ask (anime's rule): a browser names the page in
+        Origin and says in Sec-Fetch-Site whether it is this site's own. A plain program sends neither."""
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.lower() != f"http://{host}":
+            return False
+        site = self.headers.get("Sec-Fetch-Site")
+        return site is None or site in ("same-origin", "none")
+
+    def local_token_ok(self):
+        got = self.headers.get(LOCAL_TOKEN_HEADER) or ""
+        return secrets.compare_digest(got.encode("ascii", "replace"), LOCAL_TOKEN.encode())
 
     def who(self):
-        """The signed-in account; a request made on this PC itself (not through the tunnel) needs none."""
+        """The signed-in account; a request made on this PC itself (not through the tunnel) needs none. Without the
+        X-Manga-Token header such a request is treated like a guest link: it can browse and read, but sees no
+        AniList account (another account on this PC, or a sandboxed program, must not read the owner's lists)."""
         if self.local():
-            return {"login": "this PC", "local": True}
+            return {"login": "this PC", "local": True, "guest": not self.local_token_ok()}
         return self.server.gate.sphere(self.headers.get("X-Sphere-Auth"), self.server.hostname)
 
     def bad_framing(self):
@@ -1286,10 +1530,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
 
     def body(self):
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = -1
+        given = (self.headers.get("Content-Length") or "0").strip()
+        length = int(given) if digits(given, 6) else -1   # int() would also take "+5", " 5" or "1_0"
         if not 0 <= length <= 4096:
             self.close_connection = True
             raise Problem(400, "Bad request")
@@ -1315,15 +1557,18 @@ class Handler(BaseHTTPRequestHandler):
             if origin is not None and urlsplit(origin).netloc.lower() != host:
                 self.close_connection = True
                 return self.json(403, {"error": "forbidden"})
+        elif path == "/livez":   # the process answers (the cluster's liveness probe): never the database's state
+            return self.json(200, health(True))
         elif path == "/healthz":
-            return self.send(200, "ok")
+            ok = DB.health()
+            return self.json(200 if ok else 503, health(ok, **({} if ok else {"error": "database unavailable"})))
         user = self.who()
         html = lambda text, status=200, extra=None: self.send(status, text, "text/html; charset=utf-8", extra)  # noqa: E731
 
         # ---- signing in (at the gateway) ----
         if path == "/login" and method != "POST":
-            if user:
-                return self.send(303, extra={"Location": safe_next(one("next"))})
+            if user:   # percent-encoded: a header can carry only Latin-1, and non-ASCII is sent as UTF-8 escapes
+                return self.send(303, extra={"Location": quote(safe_next(one("next")), safe=LOCATION_SAFE)})
             return html(message_page("Manga", "Sign in with spherein.space to read and keep your AniList up to date.",
                                      "/.sphere/login", "Sign in with spherein.space"), 401)
         if path in OPEN and method != "POST":
@@ -1337,11 +1582,13 @@ class Handler(BaseHTTPRequestHandler):
 
         if method == "POST":
             data = self.body()
+            if user.get("local") and not self.local_token_ok():
+                raise Problem(403, f"A change made on this PC needs the {LOCAL_TOKEN_HEADER} header (the token is in local-token.txt in the data folder).")
             if path == "/api/read":
                 if user.get("guest"):
                     raise Problem(403, "A guest link cannot change AniList.")
                 media_id, chapter = data.get("id"), data.get("ch")
-                if not isinstance(media_id, int) or media_id <= 0:
+                if not isinstance(media_id, int) or isinstance(media_id, bool) or not 0 < media_id < 10**9:
                     raise Problem(400, "Unknown title")
                 return self.json(200, mark_read(media_id, chapter))
             return self.json(404, {"error": "Not found"})
@@ -1380,26 +1627,42 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/chapters":
             if not digits(one("id")):
                 raise Problem(400, "Unknown title")
+            guest = bool(user.get("guest"))
+            # Choosing a source title by hand is the owner's: a guest gets the automatic matches only.
             picks = {"md": one("md") if UUID.fullmatch(one("md")) else None, "wc": one("wc") if ULID.fullmatch(one("wc")) else None}
-            titles = []
-            if not any(picks.values()):
-                # The titles always come from AniList, never the request: a made-up title could otherwise
-                # store a wrong match in sources.json for 14 days (and only real AniList ids get stored).
-                m = info(int(one("id")))
-                titles = [t for t in dict.fromkeys([m["romaji"], m["english"], m["title"]]) if t][:3]
+            if guest:
+                picks = {"md": None, "wc": None}
+            # Always a real, non-adult AniList title (info() refuses others), picked or not. The titles come from
+            # AniList, never the request: a made-up title could otherwise store a wrong match for 14 days.
+            m = info(int(one("id")))
+            titles = [t for t in dict.fromkeys([m["romaji"], m["english"], m["title"]]) if t][:3]
             # A guest reads what is cached (or looks it up once); only the owner can make it look again.
-            return self.json(200, chapters(int(one("id")), titles, picks, one("refresh") == "1" and not user.get("guest")))
+            found = chapters(int(one("id")), titles, picks, one("refresh") == "1" and not guest, guest=guest)
+            return self.json(200, {**found, "canPick": not guest})
         if path == "/api/pages":
-            kind = one("src")
+            kind, cid = one("src"), one("cid")
             if kind not in ("md", "wc"):
                 raise Problem(400, "Unknown source")
-            return self.json(200, pages(kind, one("cid"), one("saver") == "1", one("refresh") == "1" and not user.get("guest")))
+            if user.get("guest"):
+                # A guest reads chapters of titles the site shows, not any chapter id at either source.
+                if not digits(one("id")) or not (UUID if kind == "md" else ULID).fullmatch(cid) \
+                        or not chapter_of_title(int(one("id")), kind, cid, guest=True):
+                    raise Problem(404, "Unknown chapter")
+            return self.json(200, pages(kind, cid, one("saver") == "1", one("refresh") == "1" and not user.get("guest")))
         return self.json(404, {"error": "Not found"})
 
     def relay(self, target):
         """One page image, for a browser that could not get it from the source directly."""
         if not relay_allowed(target):
             return self.send(404, "Not found")
+        if not relay_slots.acquire(timeout=10):
+            return self.send(503, "Busy", extra={"Retry-After": "5"})
+        try:
+            return self._relay(target)
+        finally:
+            relay_slots.release()
+
+    def _relay(self, target):
         headers = {"User-Agent": BROWSER_UA, "Accept": "image/avif,image/webp,image/*,*/*"}
         if urlsplit(target).hostname in wc_image_hosts:
             headers["Referer"] = WEEB + "/"
@@ -1414,8 +1677,8 @@ class Handler(BaseHTTPRequestHandler):
                 size = (r.headers.get("Content-Length") or "").strip()
                 if r.status == 200 and digits(size) and 0 < int(size) <= IMAGE_MAX and not r.headers.get("Content-Encoding"):
                     return self.relay_stream(r, int(size), kind, extra)
-                data = r.read(IMAGE_MAX + 1)   # no length given: read whole (it has to be counted before it is sent)
-                if len(data) > IMAGE_MAX:
+                data = r.read(RELAY_BUFFER_MAX + 1)   # no length given: read whole (counted before it is sent)
+                if len(data) > RELAY_BUFFER_MAX:
                     return self.send(502, "Image too large")
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
             return self.send(502, "Image unavailable")
@@ -1451,6 +1714,9 @@ def watch_for_stalls():
         sys.stderr.fileno()
     except (AttributeError, OSError, ValueError):
         return
+    # server.log moved aside: point the dump at the new file at once, not up to 5 s later (the old descriptor
+    # number may by then belong to something else).
+    _RotatingLog.on_reopen = lambda: faulthandler.dump_traceback_later(10, file=sys.stderr)
     while True:
         # re-armed every 5 s (it was every 1 s); the 10 s timeout stays above that, so a
         # normal loop never fires it and any freeze of 10 s or more (often from 5 s) is dumped
@@ -1466,15 +1732,22 @@ def main():
                         help="the public name the Cloudflare Tunnel serves this under")
     parser.add_argument("--dry-run", action="store_true", default=os.environ.get("MANGAVIEWER_DRY_RUN") == "1",
                         help="log AniList progress changes instead of sending them")
+    parser.add_argument("--bind", default=os.environ.get("MANGAVIEWER_BIND") or "127.0.0.1",
+                        help="address to listen on (0.0.0.0 in the cluster)")
+    parser.add_argument("--import-legacy", metavar="DIR",
+                        help="import sources.json from DIR into PostgreSQL (idempotent), then exit")
     args = parser.parse_args()
+    if args.import_legacy:
+        print(json.dumps(sphere_pg.import_legacy(DB, {"sources.json": sources}, args.import_legacy, log)))
+        return
     DRY_RUN = args.dry_run
-    server = Server(("127.0.0.1", args.port), Handler)
+    server = Server((args.bind, args.port), Handler)
     server.hostname = args.hostname.strip().lower().strip(".")
     server.local_hosts = {f"127.0.0.1:{args.port}", f"localhost:{args.port}"}
     server.hosts = {server.hostname} | server.local_hosts
     server.gate = Gate()
     threading.Thread(target=watch_for_stalls, name="stall-watch", daemon=True).start()
-    log(f"MangaViewer on http://127.0.0.1:{args.port} for https://{server.hostname}{' (dry run: AniList is not changed)' if DRY_RUN else ''}")
+    log(f"MangaViewer on http://{args.bind}:{args.port} for https://{server.hostname}{' (dry run: AniList is not changed)' if DRY_RUN else ''}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
