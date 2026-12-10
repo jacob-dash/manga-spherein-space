@@ -781,7 +781,8 @@ const loadChapters = (id, refresh = false) => refresh ? (memo.delete('ch' + id),
 const loadPages = (src, cid, saver, refresh = false) => {
     const k = `pg${src}${cid}${saver ? 1 : 0}`;
     if (refresh) memo.delete(k);
-    return once(k, src === 'md' ? 8 * 60_000 : 40 * 60_000, () => api(`/api/pages?src=${src}&cid=${encodeURIComponent(cid)}${saver ? '&saver=1' : ''}${refresh ? '&refresh=1' : ''}`));
+    // The title goes along: a guest may read only chapters of the title's own list.
+    return once(k, src === 'md' ? 8 * 60_000 : 40 * 60_000, () => api(`/api/pages?src=${src}&cid=${encodeURIComponent(cid)}&id=${encodeURIComponent(R.al)}${saver ? '&saver=1' : ''}${refresh ? '&refresh=1' : ''}`));
 };
 // What AniList says you have read of a title (any list).
 function aniEntry(id) {
@@ -1178,7 +1179,7 @@ function drawChapters() {
     $('#chCount').textContent = all.length ? `${all.length}${ani ? ` · read ${ani.progress}` : ''}` : '';
     // A source that found no exact match: let the right title be picked from what it found.
     const cands = src.candidates || [];
-    $('#pickBox').hidden = all.length > 0 || !cands.length;
+    $('#pickBox').hidden = all.length > 0 || !cands.length || M.data?.canPick === false;
     $('#pickTitle').textContent = `Not matched on ${SRC_NAME[M.src]}: choose the right one`;
     fill($('#pickList'), cands.map(c => `<button type="button" data-pick="${esc(c.id)}"><span class="n">${esc(c.title || c.id)}</span><span class="c">${esc([c.year, c.last ? 'last ch. ' + c.last : '', c.al ? 'AniList ' + c.al : ''].filter(Boolean).join(' · '))}</span></button>`).join(''));
     const note = $('#chNote');
