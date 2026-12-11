@@ -144,8 +144,9 @@ HEADERS = {
 }
 # The app page: its inline script is allowed by hash (worked out from index.html as it is on disk),
 # so an injected <script> or event handler never runs. Page images come from changing hosts, hence https:.
-APP_CSP = ("default-src 'self'; script-src 'self' {hashes}; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; "
-           "connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+APP_CSP = ("default-src 'self'; script-src 'self' {hashes} 'report-sample'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; "
+           "connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; "
+           "report-uri /csp-report")
 # A relayed page image: never a document that can run anything, even if opened on its own.
 IMG_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"}
@@ -787,7 +788,8 @@ def mark_read(media_id, chapter):
 # Which MangaDex / Weeb Central title an AniList id is, kept in PostgreSQL
 # (table sources: al id -> {md, wc, md_at, wc_at, pick, latest}; sources.json before 2026-12-09).
 
-DB = sphere_pg.Db("manga", ROOT, [sphere_pg.kv_table_sql("sources"), sphere_pg.kv_table_sql("image_hosts")],
+DB = sphere_pg.Db("manga", ROOT, [sphere_pg.kv_table_sql("sources"), sphere_pg.kv_table_sql("image_hosts"),
+                                   sphere_pg.kv_table_sql("page_reports")],
                   lambda text: Problem(503, text), log, STATE)
 sources = sphere_pg.KV(DB, "sources", "sources.json")
 
@@ -1330,11 +1332,84 @@ INLINE_SCRIPT = re.compile(rb"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", re.S 
 
 def app_csp(raw, etag):
     """APP_CSP with the sha256 of every inline <script> in this version of index.html."""
-    if etag not in _csp_memo:
-        hashes = " ".join(f"'sha256-{base64.b64encode(hashlib.sha256(s).digest()).decode()}'" for s in INLINE_SCRIPT.findall(raw))
-        _csp_memo.clear()
-        _csp_memo[etag] = APP_CSP.format(hashes=hashes)
-    return _csp_memo[etag]
+    # Browsers hash a script as parsed, with CRLF and CR line ends turned into LF: hashing the raw bytes of a CRLF
+    # copy (an image built from a Windows checkout) blocks every inline script and leaves a blank page.
+    csp = _csp_memo.get(etag)
+    if csp is None:
+        texts = (s.replace(b"\r\n", b"\n").replace(b"\r", b"\n") for s in INLINE_SCRIPT.findall(raw))
+        csp = APP_CSP.format(hashes=" ".join(f"'sha256-{base64.b64encode(hashlib.sha256(s).digest()).decode()}'" for s in texts))
+        _csp_memo.clear()   # one version of the page at a time
+        _csp_memo[etag] = csp
+    return csp
+
+
+# ---- the page's own health ----
+# A page whose scripts the browser refuses still answers 200, so /healthz alone said nothing when a CSP mismatch left
+# the page blank (2026-12-10). The CSP asks browsers to report what it blocks (report-uri, with a sample of the
+# script); a report counts only when the sample is the start of one of this page's own inline scripts (not an
+# extension's) under the policy served now. It is kept in the database, so every pod's /healthz says ok: false until
+# a deploy changes the policy, and the monitor shows the site as degraded.
+PAGE_REPORTS = sphere_pg.KV(DB, "page_reports")
+PAGE_REPORT_DAYS = 2
+_page_seen = {"at": 0.0, "value": None, "wrote": 0.0}
+
+
+def _squash(text):
+    return " ".join(str(text).split())
+
+
+def page_policy():
+    found = asset(WEB / "index.html")
+    return (found[0], app_csp(found[0], found[1])) if found else (b"", "")
+
+
+def own_script_blocked(report):
+    """What to keep from a CSP report that says one of this page's own inline scripts was blocked, else None."""
+    if not isinstance(report, dict):
+        return None
+    directive = str(report.get("effective-directive") or report.get("violated-directive") or "")
+    sample = _squash(report.get("script-sample") or "")
+    if str(report.get("blocked-uri") or "") != "inline" or not directive.startswith("script-src") or len(sample) < 8:
+        return None
+    raw, policy = page_policy()
+    if not policy or _squash(report.get("original-policy") or "") != _squash(policy):
+        return None   # an old copy of the page in some tab, or not our policy at all
+    texts = (_squash(s.replace(b"\r\n", b"\n").replace(b"\r", b"\n").decode("utf-8", "replace"))[:400]
+             for s in INLINE_SCRIPT.findall(raw))
+    if not any(t.startswith(sample) for t in texts):
+        return None
+    page = urlsplit(str(report.get("document-uri") or "")).path[:200]
+    return {"at": int(time.time() * 1000), "policy": hashlib.sha256(policy.encode()).hexdigest(), "page": page,
+            "sample": sample[:40]}
+
+
+def note_page_report(data):
+    found = own_script_blocked(data.get("csp-report") if isinstance(data, dict) else None)
+    if not found or time.monotonic() - _page_seen["wrote"] < 60:
+        return
+    _page_seen["wrote"] = time.monotonic()
+    log(f"[page] a browser blocked this page's own script ({found['page'] or '/'}: {found['sample']!r})")
+    try:
+        PAGE_REPORTS.put("blocked", found)
+        _page_seen["at"] = 0.0
+    except Exception as e:   # noqa: BLE001 - the log line above still says it
+        log(f"[page] could not keep the report: {type(e).__name__}")
+
+
+def page_problem():
+    """The /healthz problem while browsers report this page's own script blocked under the policy served now."""
+    if time.monotonic() - _page_seen["at"] > 15:
+        try:
+            _page_seen["value"] = PAGE_REPORTS.get("blocked")
+        except Exception:   # noqa: BLE001 - the database's own state is reported separately
+            pass
+        _page_seen["at"] = time.monotonic()
+    found = _page_seen["value"]
+    if not isinstance(found, dict) or time.time() * 1000 - found.get("at", 0) > PAGE_REPORT_DAYS * 86_400_000:
+        return None
+    if found.get("policy") != hashlib.sha256(page_policy()[1].encode()).hexdigest():
+        return None   # a later deploy changed the page or its policy
+    return f"browsers block the page's script ({found.get('page') or '/'}), so it does not load"
 
 
 class Server(ThreadingHTTPServer):
@@ -1552,6 +1627,10 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path, query, method = url.path, parse_qs(url.query), self.command
         one = lambda name: (query.get(name) or [""])[0].strip()  # noqa: E731
+        if path == "/csp-report" and method == "POST":
+            data = self.body() if self.who() else {}
+            note_page_report(data)
+            return self.send(204, b"")
         if method == "POST":
             origin = self.headers.get("Origin")
             if origin is not None and urlsplit(origin).netloc.lower() != host:
@@ -1561,7 +1640,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, health(True))
         elif path == "/healthz":
             ok = DB.health()
-            return self.json(200 if ok else 503, health(ok, **({} if ok else {"error": "database unavailable"})))
+            if not ok:
+                return self.json(503, health(False, error="database unavailable"))
+            problem = page_problem()   # still 200: the pods can serve, the page itself is broken
+            return self.json(200, health(not problem, **({"problems": [problem]} if problem else {})))
         user = self.who()
         html = lambda text, status=200, extra=None: self.send(status, text, "text/html; charset=utf-8", extra)  # noqa: E731
 
