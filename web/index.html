@@ -1628,5 +1628,15 @@ dragScroll($('#libTabs'));
 if (!history.state) history.replaceState({y: 0, n: 0}, '');
 render();
 </script>
+<script>
+// Ctrl+click (Cmd+click on a Mac) on the page itself, not on a link, button, card or field: the next of the three
+// media sites, anime -> manga -> west -> anime, in this tab. The same script is in all three pages.
+addEventListener('click', e => {
+    if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.button !== 0 || e.defaultPrevented) return;
+    if (e.target.closest('a, button, input, select, textarea, label, video, iframe, [contenteditable], [role=button], [onclick], [tabindex]:not([tabindex="-1"])')) return;
+    const ring = ['anime', 'manga', 'west'], here = ring.indexOf(location.hostname.split('.')[0]);
+    location.href = `https://${ring[(here + 1) % ring.length]}.spherein.space/`;
+});
+</script>
 </body>
 </html>
