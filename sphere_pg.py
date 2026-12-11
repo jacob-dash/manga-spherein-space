@@ -302,8 +302,36 @@ class KV:
         with self.db.conn() as c:
             c.execute(f"delete from {self.table} where key = %s", (str(key),))
 
+    def change_one(self, key, fn):
+        """fn(doc) changes one document in place (an empty dict when there is none) and returns a result; the
+        document is written only when it changed (a missing one only when fn put something in it). Reads and locks
+        that one row (select ... for update), so saves of different keys never wait on each other; use it instead of
+        change() whenever one key is enough. Concurrent first writes of the same new key: the last one wins."""
+        key = str(key)
+        if self._file_mode():
+            with self.lock:
+                before = self.data.get(key)
+                doc = copy.deepcopy(before) if isinstance(before, dict) else {}
+                result = fn(doc)
+                if (before is not None and doc != before) or (before is None and doc):
+                    self.data[key] = doc
+                    self._save()
+                return copy.deepcopy(result)
+        with self.db.conn() as c:
+            # Shared: any number of change_one at once, but never beside a whole-map change() (which takes it exclusive).
+            c.execute("select pg_advisory_xact_lock_shared(%s, %s)", (self.db.lock_id & 0x7FFFFFFF, self.key_lock))
+            row = c.execute(f"select value from {self.table} where key = %s for update", (key,)).fetchone()
+            before = row[0] if row else None
+            doc = copy.deepcopy(before) if isinstance(before, dict) else {}
+            result = fn(doc)
+            if (before is not None and doc != before) or (before is None and doc):
+                c.execute(f"insert into {self.table} (key, value) values (%s, %s) on conflict (key) do update "
+                          f"set value = excluded.value, updated_at = now()", (key, Jsonb(doc)))
+            return copy.deepcopy(result)
+
     def change(self, fn):
-        """fn(map) changes the whole map in place and returns a result; only changed documents are written."""
+        """fn(map) changes the whole map in place and returns a result; only changed documents are written. Reads the
+        whole table: prefer change_one() when only one key changes."""
         if self._file_mode():
             with self.lock:
                 result = fn(self.data)
