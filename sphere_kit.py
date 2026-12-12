@@ -15,6 +15,9 @@ Standard library only.
     now_ms(), iso(ms)              storage timestamps are integer ms; wire timestamps are ISO 8601 UTC
     connect_sqlite(path)           sqlite3 connection with WAL, synchronous=NORMAL, busy timeout, foreign keys
     migrate(conn, steps)           run schema steps past PRAGMA user_version, one transaction each
+    build_info(src_dir=None)       which build runs, for /healthz "build": {commit, dirty, built_at, source}. From env
+                                   SPHERE_BUILD (JSON, set in images; source "env"), else git in src_dir (default: this
+                                   file's folder; source "git"), else all None (source "none"). Cached per folder.
 """
 from __future__ import annotations
 
@@ -22,7 +25,9 @@ import datetime as _dt
 import gzip
 import json
 import os
+import re
 import sqlite3
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -149,3 +154,52 @@ def migrate(conn: sqlite3.Connection, steps) -> int:
             conn.execute(f"PRAGMA user_version={n}")
         have = n
     return have
+
+
+# Build identity. Git flags: a CRLF checkout or a 9p mount's file modes must not count as changes.
+_GIT_FLAGS = ["-c", "core.autocrlf=true", "-c", "core.filemode=false"]
+_HEX = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})$")
+_builds: dict[str, dict] = {}
+
+
+def _build_from_env(text: str):
+    try:
+        v = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(v, dict):
+        return None
+    commit = v.get("commit")
+    commit = commit.lower() if isinstance(commit, str) and _HEX.match(commit.lower()) else None
+    dirty = v.get("dirty") if isinstance(v.get("dirty"), bool) else None
+    built_at = v.get("built_at") if isinstance(v.get("built_at"), str) and v.get("built_at") else None
+    return {"commit": commit, "dirty": dirty, "built_at": built_at, "source": "env"}
+
+
+def _git(directory: str, args: list[str]):
+    try:
+        r = subprocess.run(
+            ["git", *_GIT_FLAGS, *args], cwd=directory, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=1.0, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+
+
+def build_info(src_dir=None) -> dict:
+    key = os.path.abspath(str(src_dir) if src_dir is not None else os.path.dirname(os.path.abspath(__file__)))
+    if key in _builds:
+        return dict(_builds[key])
+    info = _build_from_env(os.environ["SPHERE_BUILD"]) if os.environ.get("SPHERE_BUILD") else None
+    if info is None:
+        head = (_git(key, ["rev-parse", "HEAD"]) or "").strip().lower()
+        if _HEX.match(head):
+            status = _git(key, ["status", "--porcelain", "--untracked-files=no"])
+            dirty = None if status is None else status.strip() != ""
+            info = {"commit": head, "dirty": dirty, "built_at": None, "source": "git"}
+    if info is None:
+        info = {"commit": None, "dirty": None, "built_at": None, "source": "none"}
+    _builds[key] = info
+    return dict(info)

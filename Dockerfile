@@ -13,3 +13,7 @@ RUN python -m compileall -q /app
 USER 10001:10001
 EXPOSE 8799
 CMD ["python", "server.py"]
+# Build identity for /healthz (scripts/build.sh in sphere-server/k8s passes it). It changes with every build, so it
+# comes last and busts no cached layer.
+ARG SPHERE_BUILD
+ENV SPHERE_BUILD=$SPHERE_BUILD
