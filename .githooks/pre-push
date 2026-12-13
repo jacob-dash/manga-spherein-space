@@ -1,5 +1,5 @@
 #!/bin/sh
-# Pre-push check: every tracked Python file must byte-compile (this repo has no automated test suite).
+# Pre-push check: every tracked Python file must byte-compile, and the tests (tests/) must pass.
 # Enable once per clone: git config privacy-guard.localhooks .githooks   (or core.hooksPath without the guard)
 # Skip: SPHERE_CHECKS=off git push. Interpreter: $SPHERE_PYTHON, else Python 3.13 under $LOCALAPPDATA, else python3.
 if [ "${SPHERE_CHECKS:-on}" = "off" ]; then
@@ -25,6 +25,11 @@ fi
 echo "pre-push: byte-compiling the tracked .py files"
 git ls-files -z -- '*.py' | xargs -0 "$py" -m py_compile || {
   echo "pre-push: a Python file does not compile; push refused (SPHERE_CHECKS=off to skip)" >&2
+  exit 1
+}
+echo "pre-push: running the tests"
+"$py" -m unittest discover -s tests -q || {
+  echo "pre-push: tests failed; push refused (SPHERE_CHECKS=off to skip)" >&2
   exit 1
 }
 echo "pre-push: ok"

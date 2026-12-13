@@ -7,8 +7,10 @@ Port 8799. Served from k3s (Deployment, 2 replicas) behind the spherein.space ga
 
 ## Checks
 
-- There is no automated test suite. The pre-push hook (`.githooks/pre-push`) byte-compiles every tracked `.py`
-  file with Python 3.13 (`$LOCALAPPDATA/Programs/Python/Python313/python.exe`; Python is not on PATH):
+- Tests: `"$LOCALAPPDATA/Programs/Python/Python313/python.exe" -m unittest discover -s tests` (Python is not on
+  PATH). They use a temp data folder with `SPHERE_PG=off` and stub AniList and the alert webhook: keep it that way.
+  New routes get a test of the guest / no-token case in `tests/test_server.py` (class `Routes`).
+- The pre-push hook (`.githooks/pre-push`) byte-compiles every tracked `.py` file and runs the tests:
   `sh .githooks/pre-push`. Enable once per clone: `git config privacy-guard.localhooks .githooks`.
   `SPHERE_CHECKS=off git push` skips it.
 - Trying a change: a copy on a spare port with no database and no AniList writes:
@@ -32,7 +34,12 @@ Port 8799. Served from k3s (Deployment, 2 replicas) behind the spherein.space ga
 - `requirements.txt` is hash-pinned; regenerate the hashes (see its header) instead of loosening a pin.
 - Loopback POSTs need the `X-Manga-Token` local token; without it a request from this PC is a guest. Keep it that way,
   and keep refusing "this PC" when `Origin` is foreign or `Sec-Fetch-Site` is not same-origin/none.
-- Guests (amr `guest`) get no AniList lists, no picks and the guest page rules: check `amr` on every new route.
+- Guests (amr `guest`) get no AniList lists, no picks, no places, history, progress or scores, and the guest page
+  rules: check `amr` on every new route.
+- New chapter alerts stay off unless `MANGAVIEWER_ALERT_WEBHOOK` / `MANGAVIEWER_ALERT_FILE` holds a Discord webhook
+  URL. Never put a real webhook in a test or a test copy, and never print it.
+- `web/sw.js` is the service worker: a change there that renames a cache must keep the `manga-` prefix (old ones
+  are deleted by that prefix).
 - Blank-page check: inline scripts are allowed by CSP hash, computed the way browsers do (CRLF turned into LF).
   Never hash raw bytes; images built from a Windows tree carry CRLF. A `/csp-report` sample from one of the
   page's own scripts makes `/healthz` say `ok: false` with `problems` (table `page_reports`, key `blocked`).
