@@ -20,10 +20,15 @@ must check is_guest(who) before anything a guest shouldn't do.
 Needs the `cryptography` package. The public key is %LOCALAPPDATA%\sphere-auth\signing.pub
 (SPHERE_AUTH_PUBLIC_KEY_FILE overrides); the gateway writes a new one on every start, so it is
 read again whenever the file's modification time changes. No key file: always None.
+
+The file may hold several PEM public keys (at most 8), one after the other: an assertion signed by
+any of them is accepted. That is how the gateway's signing key is replaced without a moment where
+sites refuse sign-ins (scripts/rotate-key.mjs in the gateway's repo).
 """
 import base64
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -31,7 +36,9 @@ from pathlib import Path
 HEADER = "x-sphere-auth"
 
 _lock = threading.Lock()
-_cache = {}  # path -> (mtime_ns, key or None)
+_cache = {}  # path -> (mtime_ns, [keys])
+_MAX_KEYS = 8
+_PEM = re.compile(rb"-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----", re.S)
 
 
 def _key_file():
@@ -39,23 +46,42 @@ def _key_file():
                 or str(Path(os.environ.get("LOCALAPPDATA", "~")) / "sphere-auth" / "signing.pub")).expanduser()
 
 
-def _public_key():
+def keys_from_pem(data):
+    """The Ed25519 public keys in a PEM text (bytes), in order; anything else is skipped."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+    except Exception:  # no package: no keys
+        return []
+    out = []
+    for block in _PEM.findall(data or b""):
+        try:
+            k = load_pem_public_key(block)
+        except Exception:
+            continue
+        if isinstance(k, Ed25519PublicKey):
+            out.append(k)
+        if len(out) >= _MAX_KEYS:
+            break
+    return out
+
+
+def _public_keys():
     f = _key_file()
     try:
         m = f.stat().st_mtime_ns
     except OSError:
-        return None
+        return []
     with _lock:
         c = _cache.get(str(f))
         if c and c[0] == m:
             return c[1]
         try:
-            from cryptography.hazmat.primitives.serialization import load_pem_public_key
-            key = load_pem_public_key(f.read_bytes())
-        except Exception:  # no package, unreadable or bad file: no key
-            key = None
-        _cache[str(f)] = (m, key)
-        return key
+            keys = keys_from_pem(f.read_bytes())
+        except Exception:  # unreadable: no keys
+            keys = []
+        _cache[str(f)] = (m, keys)
+        return keys
 
 
 def _b64(s):
@@ -85,11 +111,24 @@ def identity(token, host, now=None, guests=False, expect_host=None):
     parts = token.split(".")
     if len(parts) != 3 or parts[0] != "v2" or not parts[1] or not parts[2]:
         return None
-    key = _public_key()
-    if key is None:
+    keys = _public_keys()
+    if not keys:
         return None
     try:
-        key.verify(_b64(parts[2]), ("v2." + parts[1]).encode())
+        sig, signed = _b64(parts[2]), ("v2." + parts[1]).encode()
+    except Exception:
+        return None
+    good = False
+    for key in keys:
+        try:
+            key.verify(sig, signed)
+            good = True
+            break
+        except Exception:
+            continue
+    if not good:
+        return None
+    try:
         p = json.loads(_b64(parts[1]))
     except Exception:
         return None
