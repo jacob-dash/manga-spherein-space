@@ -133,6 +133,10 @@ OPEN = {   # served without a session
     "/icon.svg": (WEB / "icon.svg", "image/svg+xml"),
     "/tv.js": (WEB / "tv.js", "text/javascript"),
 }
+# The service worker (offline chapters): served to anyone signed in, never cached by the browser's HTTP cache.
+# Its own policy lets it fetch page images from the sources (https:) when the page asks it to save a chapter.
+SW_FILE = WEB / "sw.js"
+SW_CSP = "default-src 'none'; connect-src 'self' https:; img-src 'self' https:"
 HEADERS = {
     "X-Robots-Tag": "noindex, nofollow",
     "X-Content-Type-Options": "nosniff",
@@ -151,7 +155,8 @@ APP_CSP = ("default-src 'self'; script-src 'self' {hashes} 'report-sample'; styl
 IMG_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"}
 IMAGE_MAX = 20_000_000
-DRY_RUN = False   # --dry-run: AniList changes are logged, not sent
+DRY_RUN = False   # --dry-run: AniList changes (and alerts) are logged, not sent
+PUBLIC_HOST = "manga.spherein.space"   # --hostname
 
 
 def log(*parts):
@@ -751,6 +756,7 @@ def mark_read(media_id, chapter):
         raise Problem(404, "That title was not found.")
     entry = media.get("mediaListEntry") or {}
     progress, current = entry.get("progress") or 0, entry.get("status")
+    was = {"was": progress, "wasStatus": current}
     if progress >= chapter:
         return {"progress": progress, "status": current, "changed": False}
     total = media.get("chapters")
@@ -775,13 +781,85 @@ def mark_read(media_id, chapter):
         status = "CURRENT"
     if DRY_RUN:
         log(f"[anilist] dry run: would set {media_id} to chapter {chapter} ({status}; was {progress}, {current or 'not listed'})")
-        return {"progress": chapter, "status": status, "changed": True, "dry": True, "was": progress}
-    mutation = "mutation ($m: Int, $p: Int, $s: MediaListStatus) { SaveMediaListEntry(mediaId: $m, progress: $p, status: $s) { progress status } }"
-    saved = anilist_as_user(mutation, {"m": media_id, "p": chapter, "s": status})["SaveMediaListEntry"]
+        return {"progress": chapter, "status": status, "changed": True, "dry": True, **was}
+    saved = save_entry(media_id, progress=chapter, status=status)
+    log(f"[anilist] marked {media_id} chapter {chapter} ({saved.get('status')})")
+    return {"progress": saved.get("progress"), "status": saved.get("status"), "changed": True, **was}
+
+
+def save_entry(media_id, **fields):
+    """SaveMediaListEntry with these fields (progress, status, scoreRaw), then the cached lists are dropped."""
+    types = {"progress": "Int", "status": "MediaListStatus", "scoreRaw": "Int"}
+    args = ", ".join(f"${k}: {types[k]}" for k in fields)
+    sets = ", ".join(f"{k}: ${k}" for k in fields)
+    mutation = f"mutation ($m: Int, {args}) {{ SaveMediaListEntry(mediaId: $m, {sets}) {{ progress status score(format: POINT_10_DECIMAL) }} }}"
+    saved = anilist_as_user(mutation, {"m": media_id, **fields})["SaveMediaListEntry"]
     if account := anilist_account():
         cache.drop(("reading", account["user"]["id"]), ("lists", account["user"]["id"]))
-    log(f"[anilist] marked {media_id} chapter {chapter} ({saved.get('status')})")
-    return {"progress": saved.get("progress"), "status": saved.get("status"), "changed": True}
+    return saved
+
+
+SET_STATUSES = ("CURRENT", "PLANNING", "COMPLETED", "PAUSED", "DROPPED", "REPEATING")
+
+
+def valid_media_id(value):
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 < value < 10**9:
+        raise Problem(400, "Unknown title")
+    return value
+
+
+def set_progress(media_id, chapter, status=None):
+    """Sets AniList progress to exactly this chapter, up or down ("read up to here", and undoing a change).
+    `status`, when given, is put back as it was (an undo); otherwise it follows the same rules as mark_read."""
+    if not isinstance(chapter, int) or isinstance(chapter, bool) or not 0 <= chapter <= 100000:
+        raise Problem(400, "Invalid chapter")
+    if status is not None and status not in SET_STATUSES:
+        raise Problem(400, "Invalid status")
+    q = "query ($m: Int) { Media(id: $m, type: MANGA) { chapters status mediaListEntry { status progress } } }"
+    media = anilist_as_user(q, {"m": media_id}).get("Media")
+    if not media:
+        raise Problem(404, "That title was not found.")
+    entry = media.get("mediaListEntry") or {}
+    progress, current, total = entry.get("progress") or 0, entry.get("status"), media.get("chapters")
+    if isinstance(total, int) and total > 0:
+        chapter = min(chapter, total)
+    if status is None:
+        if total and chapter >= total and media.get("status") in ("FINISHED", "CANCELLED"):
+            status = "COMPLETED"
+        elif current == "REPEATING":
+            status = "REPEATING"
+        elif chapter == 0 and current in (None, "PLANNING"):
+            status = "PLANNING"
+        else:
+            status = "CURRENT"
+    was = {"was": progress, "wasStatus": current}
+    if chapter == progress and status == current:
+        return {"progress": progress, "status": current, "changed": False, **was}
+    if DRY_RUN:
+        log(f"[anilist] dry run: would set {media_id} to exactly chapter {chapter} ({status}; was {progress}, {current or 'not listed'})")
+        return {"progress": chapter, "status": status, "changed": True, "dry": True, **was}
+    saved = save_entry(media_id, progress=chapter, status=status)
+    log(f"[anilist] set {media_id} to chapter {chapter} ({saved.get('status')}; was {progress})")
+    return {"progress": saved.get("progress"), "status": saved.get("status"), "changed": True, **was}
+
+
+def set_score(media_id, score):
+    """The owner's own score (0 to 10, in halves; 0 clears it) for a title already on one of their lists."""
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 10 or (score * 2) != int(score * 2):
+        raise Problem(400, "A score is 0 to 10, in steps of 0.5.")
+    q = "query ($m: Int) { Media(id: $m, type: MANGA) { mediaListEntry { status } } }"
+    media = anilist_as_user(q, {"m": media_id}).get("Media")
+    if not media:
+        raise Problem(404, "That title was not found.")
+    if not media.get("mediaListEntry"):
+        raise Problem(409, "Add the title to a list before scoring it.")
+    raw = int(round(score * 10))
+    if DRY_RUN:
+        log(f"[anilist] dry run: would score {media_id} {score}")
+        return {"score": score, "changed": True, "dry": True}
+    saved = save_entry(media_id, scoreRaw=raw)
+    log(f"[anilist] scored {media_id} {saved.get('score')}")
+    return {"score": saved.get("score") or 0, "changed": True}
 
 
 # ------------------------------------------------------------ sources ----
@@ -789,7 +867,8 @@ def mark_read(media_id, chapter):
 # (table sources: al id -> {md, wc, md_at, wc_at, pick, latest}; sources.json before 2026-12-09).
 
 DB = sphere_pg.Db("manga", ROOT, [sphere_pg.kv_table_sql("sources"), sphere_pg.kv_table_sql("image_hosts"),
-                                   sphere_pg.kv_table_sql("page_reports")],
+                                   sphere_pg.kv_table_sql("page_reports"), sphere_pg.kv_table_sql("places"),
+                                   sphere_pg.kv_table_sql("history"), sphere_pg.kv_table_sql("alerts")],
                   lambda text: Problem(503, text), log, STATE)
 sources = sphere_pg.KV(DB, "sources", "sources.json")
 
@@ -1177,16 +1256,237 @@ def warm_later(entries):
             continue
         warming.add(e["id"])
         titles = [t for t in dict.fromkeys([e.get("romaji"), e.get("english"), e.get("title")]) if t][:3]
-        warm_pool.submit(_warm, e["id"], titles)
+        warm_pool.submit(_warm, e["id"], titles, e.get("progress") or 0, e.get("title") or "")
 
 
-def _warm(al_id, titles):
+def _warm(al_id, titles, progress=0, name=""):
     try:
         chapters(al_id, titles, {}, force=True, guest=True)   # the guests' share: never in the owner's way
+        if alerts_on():
+            latest = chapter_number(((sources.get(str(al_id)) or {}).get("latest") or {}).get("n"))
+            check_alert(al_id, name, progress, latest)
     except Exception as ex:   # a background nicety: never worth more than a log line
         log(f"[warm] {al_id}: {type(ex).__name__}")
     finally:
         warming.discard(al_id)
+
+
+# ------------------------------------------------- places and history ----
+# Where the owner is in each title (the page's own "library" entry: source, chapter, page, chapters finished), kept
+# here so a phone and a TV pick up from the same page. Table places: al id -> entry. The newer entry (by its
+# `updated`, the page's clock) wins; finished chapters are merged. Finishing a chapter also adds a line to the
+# reading history (table history, key "log": {"items": [...]}, newest last). The owner's only: guests get neither.
+
+PLACES = sphere_pg.KV(DB, "places", "places.json")
+HISTORY = sphere_pg.KV(DB, "history", "history.json")
+PLACE_READ_MAX = 3000
+PLACES_SHOWN = 150
+HISTORY_MAX = 2000
+HISTORY_REPEAT = 6 * 3600   # the same chapter finished again within this long is one line, not two
+PLACE_BODY_MAX = 65536
+
+
+def _text(value, longest):
+    return value if isinstance(value, str) and len(value) <= longest and not CONTROL.search(value) else None
+
+
+def _https(value):
+    value = _text(value, 500)
+    return value if value and value.startswith("https://") else ""
+
+
+def _count(value, high=100000):
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= high else None
+
+
+def clean_place(data):
+    """The entry the page sent, with only known fields of the right shape (anything else is refused or dropped)."""
+    media_id = valid_media_id(data.get("id"))
+    src, cid = data.get("src"), data.get("cid")
+    if src not in ("md", "wc") or not isinstance(cid, str) or not (UUID if src == "md" else ULID).fullmatch(cid):
+        raise Problem(400, "Unknown chapter")
+    updated = _count(data.get("updated"), 10**14)
+    if not updated:
+        raise Problem(400, "Bad request")
+    n = data.get("n")
+    if isinstance(n, bool) or not (n is None or (isinstance(n, (int, float)) and 0 <= n < 100000)):
+        raise Problem(400, "Bad request")
+    read = data.get("read") if isinstance(data.get("read"), list) else []
+    read = [r for r in read if _text(r, 60)][-PLACE_READ_MAX:]
+    out = {"id": media_id, "src": src, "cid": cid, "updated": updated, "n": n, "read": read,
+           "ch": _text(data.get("ch"), 24) or "?", "title": _text(data.get("title"), 300) or "",
+           "cover": _https(data.get("cover")), "banner": _https(data.get("banner")),
+           "p": _count(data.get("p"), 10000) or 1, "total": _count(data.get("total"), 10000) or 0, "done": data.get("done") is True}
+    if data.get("mode") in ("paged", "strip"):
+        out["mode"] = data["mode"]
+    return out
+
+
+def _now_ms():
+    return int(time.time() * 1000)
+
+
+def cleared_at():
+    """When the places were last cleared (ms): older entries a device still holds are dropped there, not sent back."""
+    return (PLACES.get("_cleared") or {}).get("updated") or 0
+
+
+def save_place(data):
+    """Merges one entry into the stored one; returns the stored entry as it now is."""
+    new = clean_place(data)
+    if new["updated"] <= cleared_at():
+        return {}
+    noted = {}
+
+    def merge(doc):
+        if doc.get("dropped") and new["updated"] <= (doc.get("updated") or 0):
+            return dict(doc)   # removed on another device after this entry was made
+        if doc.get("dropped"):
+            doc.clear()
+        read = list(dict.fromkeys([*(doc.get("read") or []), *new["read"]]))[-PLACE_READ_MAX:]
+        finished = new["done"] and not (doc.get("done") and doc.get("cid") == new["cid"])
+        if new["updated"] >= (doc.get("updated") or 0):
+            doc.clear()
+            doc.update(new)
+        doc["read"] = read
+        if finished:
+            noted.update(id=new["id"], ch=new["ch"], n=new["n"], src=new["src"], title=new["title"] or doc.get("title") or "")
+        return dict(doc)
+    stored = PLACES.change_one(str(new["id"]), merge)
+    if noted:
+        note_history(noted)
+    return stored
+
+
+def drop_place(media_id):
+    """Leaves a marker, so a device that still has the entry removes it instead of sending it back."""
+    media_id, now = valid_media_id(media_id), _now_ms()
+
+    def drop(doc):
+        doc.clear()
+        doc.update(id=media_id, dropped=True, updated=now)
+    PLACES.change_one(str(media_id), drop)
+
+
+def clear_places():
+    now = _now_ms()
+
+    def wipe(data):
+        data.clear()
+        data["_cleared"] = {"updated": now}
+    PLACES.change(wipe)
+
+
+def all_places():
+    """The newest entries (removal markers included), by al id."""
+    found = [v for k, v in PLACES.all().items() if not k.startswith("_") and isinstance(v, dict) and v.get("id")]
+    found.sort(key=lambda v: -(v.get("updated") or 0))
+    return {str(v["id"]): v for v in found[:PLACES_SHOWN]}
+
+
+def note_history(item, now=None):
+    now = int(now or time.time())
+
+    def add(doc):
+        items = doc.setdefault("items", [])
+        for old in reversed(items[-50:]):
+            if old.get("id") == item["id"] and old.get("ch") == item["ch"] and now - old.get("at", 0) < HISTORY_REPEAT:
+                return False
+        items.append({**item, "at": now})
+        del items[:-HISTORY_MAX]
+        return True
+    return HISTORY.change_one("log", add)
+
+
+def history(now=None):
+    """The newest 200 lines, and counts over the last week, month and year."""
+    now = now or time.time()
+    items = (HISTORY.get("log") or {}).get("items") or []
+    within = lambda days: [i for i in items if now - i.get("at", 0) < days * 86400]  # noqa: E731
+    month = within(30)
+    days = {time.strftime("%Y-%m-%d", time.gmtime(i["at"])) for i in month}
+    stats = {"week": len(within(7)), "month": len(month), "year": len(within(365)), "total": len(items),
+             "titlesMonth": len({i.get("id") for i in month}), "daysMonth": len(days)}
+    return {"items": list(reversed(items[-200:])), "stats": stats}
+
+
+# ------------------------------------------------- new chapter alerts ----
+# Off unless a Discord webhook is configured (MANGAVIEWER_ALERT_WEBHOOK, or the file MANGAVIEWER_ALERT_FILE holding the
+# URL). When the background lookup of the Reading list finds a chapter past both the owner's AniList progress and
+# the last one already announced, one plain message goes to that webhook. The first sighting of a title only records
+# where it is (no flood of old news when alerts are turned on). Table alerts: al id -> {"n": last announced}; the row
+# lock in change_one makes sure that two pods never announce the same chapter twice. --dry-run logs instead.
+
+ALERTS = sphere_pg.KV(DB, "alerts", "alerts.json")
+ALERT_HOOK = re.compile(r"https://(?:discord\.com|discordapp\.com|ptb\.discord\.com|canary\.discord\.com)/api/webhooks/\d{5,30}/[\w-]{20,120}")
+ALERT_EVERY = WARM_EVERY // 2   # a title warmed just under WARM_EVERY ago is looked at on the next round
+
+
+def alert_webhook():
+    value = os.environ.get("MANGAVIEWER_ALERT_WEBHOOK") or ""
+    if not value and os.environ.get("MANGAVIEWER_ALERT_FILE"):
+        try:
+            value = Path(os.environ["MANGAVIEWER_ALERT_FILE"]).read_text("utf-8").strip()
+        except OSError:
+            value = ""
+    return value if ALERT_HOOK.fullmatch(value) else ""
+
+
+def alerts_on():
+    return bool(alert_webhook())
+
+
+def check_alert(al_id, name, progress, latest, send=None):
+    """Announces chapter `latest` of this title when it is new to the owner; True when a message went out."""
+    if latest is None:
+        return False
+    latest = int(latest)
+
+    def claim(doc):
+        seen = doc.get("n")
+        if seen is None:
+            doc["n"] = max(latest, progress)   # first sighting: only remember where it is
+            return False
+        if latest <= max(seen, progress):
+            if progress > seen:
+                doc["n"] = progress
+            return False
+        doc["n"] = latest
+        return True
+    if not ALERTS.change_one(str(al_id), claim):
+        return False
+    behind = latest - progress
+    text = (f"**New chapter**\n{name or f'AniList {al_id}'}: chapter {latest}"
+            f" ({behind} unread)\nhttps://{PUBLIC_HOST}/manga/{al_id}?go=next")
+    (send or send_alert)(text)
+    return True
+
+
+def send_alert(text):
+    hook = alert_webhook()
+    if not hook:
+        return
+    if DRY_RUN:
+        log(f"[alert] dry run: would send {text.splitlines()[1]!r}")
+        return
+    try:
+        status, _ = fetch(hook, data={"content": text, "allowed_mentions": {"parse": []}}, timeout=15)
+        if status >= 400:
+            log(f"[alert] the webhook answered {status}")
+    except Upstream as e:
+        log(f"[alert] could not send: {e}")
+
+
+def alert_loop():
+    """With alerts on, the Reading list is looked over every few hours even when nobody opens the site."""
+    time.sleep(300)
+    while True:
+        try:
+            if alerts_on():
+                reading(force=True)   # warm_later() then looks up each title, and _warm() checks it
+        except Exception as e:   # noqa: BLE001 - tried again next time
+            log(f"[alert] could not look at the Reading list: {type(e).__name__}")
+        time.sleep(ALERT_EVERY)
 
 
 # --------------------------------------------------------- image relay ----
@@ -1511,7 +1811,7 @@ class Handler(BaseHTTPRequestHandler):
     def json(self, status, data, extra=None):
         self.send(status, json.dumps(data, separators=(",", ":")), "application/json", extra)
 
-    def file(self, path, content_type, cache="private, max-age=86400"):
+    def file(self, path, content_type, cache="private, max-age=86400", csp=None):
         found = asset(path)
         if not found:
             return self.send(404, "Not found")
@@ -1525,6 +1825,8 @@ class Handler(BaseHTTPRequestHandler):
             extra["Vary"] = "Accept-Encoding"
         if content_type.startswith("text/html"):
             extra["Content-Security-Policy"] = app_csp(body, found[1])
+        elif csp:
+            extra["Content-Security-Policy"] = csp
         if etag in self.headers.get("If-None-Match", ""):
             return self.send(304, b"", content_type, extra)
         return self.send(200, body, content_type, extra, packed)
@@ -1604,10 +1906,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "POST" and not self.body_read:   # its body is still on the connection
                 self.close_connection = True
 
-    def body(self):
+    def body(self, limit=4096):
         given = (self.headers.get("Content-Length") or "0").strip()
         length = int(given) if digits(given, 6) else -1   # int() would also take "+5", " 5" or "1_0"
-        if not 0 <= length <= 4096:
+        if not 0 <= length <= limit:
             self.close_connection = True
             raise Problem(400, "Bad request")
         raw = self.rfile.read(length)
@@ -1664,23 +1966,45 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(401, {"error": "Sign in first", "login": "/login"})
 
         if method == "POST":
-            data = self.body()
+            data = self.body(PLACE_BODY_MAX if path == "/api/place" else 4096)
             if user.get("local") and not self.local_token_ok():
                 raise Problem(403, f"A change made on this PC needs the {LOCAL_TOKEN_HEADER} header (the token is in local-token.txt in the data folder).")
+            # Every change here is the owner's: a guest link (or this PC without the token) changes nothing.
+            if path in ("/api/read", "/api/progress", "/api/score") and user.get("guest"):
+                raise Problem(403, "A guest link cannot change AniList.")
+            if path in ("/api/place", "/api/places/clear") and user.get("guest"):
+                raise Problem(403, "A guest link keeps its place on its own device only.")
             if path == "/api/read":
-                if user.get("guest"):
-                    raise Problem(403, "A guest link cannot change AniList.")
-                media_id, chapter = data.get("id"), data.get("ch")
-                if not isinstance(media_id, int) or isinstance(media_id, bool) or not 0 < media_id < 10**9:
-                    raise Problem(400, "Unknown title")
-                return self.json(200, mark_read(media_id, chapter))
+                return self.json(200, mark_read(valid_media_id(data.get("id")), data.get("ch")))
+            if path == "/api/progress":
+                return self.json(200, set_progress(valid_media_id(data.get("id")), data.get("ch"), data.get("status")))
+            if path == "/api/score":
+                return self.json(200, set_score(valid_media_id(data.get("id")), data.get("score")))
+            if path == "/api/place":
+                if data.get("drop") is True:
+                    drop_place(data.get("id"))
+                    return self.json(200, {"dropped": True})
+                return self.json(200, {"place": save_place(data)})
+            if path == "/api/places/clear":
+                clear_places()
+                return self.json(200, {"cleared": True})
             return self.json(404, {"error": "Not found"})
 
         # ---- the app ----
         if APP_PATHS.match(path):
             return self.file(WEB / "index.html", "text/html; charset=utf-8", "private, no-cache")
+        if path == "/sw.js":
+            return self.file(SW_FILE, "text/javascript; charset=utf-8", "no-cache", SW_CSP)
         if path == "/img":
             return self.relay(one("u"))
+        if path == "/api/places":
+            if user.get("guest"):
+                return self.json(200, {"places": {}, "cleared": 0})
+            return self.json(200, {"places": all_places(), "cleared": cleared_at()})
+        if path == "/api/history":
+            if user.get("guest"):
+                return self.json(200, {"items": [], "stats": None})
+            return self.json(200, history())
         if path == "/api/me":
             return self.json(200, {"local": bool(user.get("local")), "guest": bool(user.get("guest")), "dry": DRY_RUN})
         if path == "/api/reading":
@@ -1823,13 +2147,18 @@ def main():
     if args.import_legacy:
         print(json.dumps(sphere_pg.import_legacy(DB, {"sources.json": sources}, args.import_legacy, log)))
         return
+    global PUBLIC_HOST
     DRY_RUN = args.dry_run
     server = Server((args.bind, args.port), Handler)
     server.hostname = args.hostname.strip().lower().strip(".")
     server.local_hosts = {f"127.0.0.1:{args.port}", f"localhost:{args.port}"}
     server.hosts = {server.hostname} | server.local_hosts
     server.gate = Gate()
+    PUBLIC_HOST = server.hostname
     threading.Thread(target=watch_for_stalls, name="stall-watch", daemon=True).start()
+    threading.Thread(target=alert_loop, name="alerts", daemon=True).start()
+    if alerts_on():
+        log("[alert] new chapter alerts are on")
     log(f"MangaViewer on http://{args.bind}:{args.port} for https://{server.hostname}{' (dry run: AniList is not changed)' if DRY_RUN else ''}")
     try:
         server.serve_forever()

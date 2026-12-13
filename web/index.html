@@ -433,6 +433,36 @@ html.reading header, html.reading nav#tabs { visibility: hidden; }
 #toast { position: fixed; left: 50%; bottom: calc(var(--nav) + 14px); transform: translateX(-50%); max-width: calc(100% - 32px); padding: 11px 16px; border-radius: 14px; background: var(--surface-3); box-shadow: 0 10px 30px rgba(0,0,0,.5); z-index: 80; font-size: 14px; }
 html.reading #toast { bottom: calc(64px + env(safe-area-inset-bottom)); }
 @media (min-width: 860px) { #toast { bottom: 24px; } }
+#toast { display: flex; align-items: center; gap: 14px; }
+#toast button { flex: none; border: 0; background: none; color: var(--accent); font-weight: 700; padding: 4px 2px; }
+.libbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 16px; }
+.libbar input { flex: 1 1 200px; min-width: 0; height: 38px; padding: 0 14px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); font-size: 15px; outline: none; -webkit-appearance: none; appearance: none; }
+.libbar input:focus { border-color: var(--accent); }
+.libbar input::placeholder { color: var(--muted); }
+.libbar .seg button { min-height: 32px; padding: 0 12px; font-size: 13px; }
+.stats { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 6px; }
+.stats div { flex: 1 1 120px; padding: 12px 14px; border-radius: 12px; background: var(--surface); }
+.stats b { display: block; font-size: 22px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.stats span { color: var(--muted); font-size: 12.5px; }
+.hist { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.hist a { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 11px; background: var(--surface); }
+.hist a:hover { background: var(--surface-2); }
+.hist .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.hist .m { color: var(--muted); font-size: 12.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.hist .day { margin: 14px 0 2px; color: var(--muted); font-size: 12.5px; font-weight: 650; }
+.chtools { display: flex; gap: 6px; }
+@media (max-width: 599px) { .chtools { margin-left: auto; } }
+#chMark, #chSave { width: 36px; height: 36px; border-radius: 10px; border: 0; background: var(--surface-2); color: var(--text-2); display: grid; place-items: center; padding: 0; }
+#chMark:hover, #chSave:hover { color: var(--text); background: var(--surface-3); }
+#chMark svg, #chSave svg { width: 18px; height: 18px; }
+#chMark[aria-pressed="true"], #chSave.on { color: var(--accent); background: var(--accent-soft); }
+#chList.marking .chrow { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
+.chrow.saved .m::before { content: "Saved"; color: var(--ok); margin-right: 8px; }
+.scorebox { display: flex; align-items: center; gap: 10px; margin-top: 14px; color: var(--text-2); font-size: 13.5px; }
+.scorebox select { height: 34px; padding: 0 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); color: var(--text); font-size: 14px; }
+.rend .score { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
+.rend .score button { width: 38px; height: 38px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-weight: 700; padding: 0; }
+.rend .score button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #1b1a18; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 
 /* ---------- TV (tv.js sets html.tv) ---------- */
@@ -573,10 +603,15 @@ html.tv #toast { font-size: 20px; padding: 16px 24px; bottom: 56px; }
 
     <section id="v-library" class="view" hidden>
         <div class="pad">
+            <div class="libbar"><input id="libFilter" type="search" placeholder="Filter this list" autocomplete="off" spellcheck="false" aria-label="Filter this list"><div class="seg" role="group" aria-label="Sort" id="libSort"></div></div>
+            <div id="libStats" hidden></div>
+            <div class="hist" id="libHist" hidden></div>
             <div class="grid" id="libGrid"></div>
             <div id="libMore"></div>
             <p class="note" id="libNote"></p>
-            <button class="linkbtn" id="clearHistory" type="button" hidden>Clear history on this device</button>
+            <p class="note" id="offNote" hidden></p>
+            <button class="linkbtn" id="clearOffline" type="button" hidden>Remove chapters saved for offline</button>
+            <button class="linkbtn" id="clearHistory" type="button" hidden>Clear reading places</button>
         </div>
     </section>
 
@@ -593,6 +628,7 @@ html.tv #toast { font-size: 20px; padding: 16px 24px; bottom: 56px; }
                     <a class="btn primary" id="readMain" href="#" data-nav hidden></a>
                     <a class="btn" id="readLatest" href="#" data-nav hidden></a>
                 </div>
+                <div class="scorebox" id="scoreBox" hidden><label for="heroScore">Your score</label><select id="heroScore"></select></div>
                 <p class="desc" id="heroDesc"></p>
                 <div class="genres" id="heroGenres"></div>
                 <dl class="facts" id="heroFacts"></dl>
@@ -601,7 +637,11 @@ html.tv #toast { font-size: 20px; padding: 16px 24px; bottom: 56px; }
                 <div class="chhead">
                     <h2>Chapters <small id="chCount"></small></h2>
                     <div class="seg" role="group" aria-label="Source" id="srcPick"></div>
-                    <button type="button" id="chOrder" aria-pressed="false" aria-label="Oldest first" title="Oldest first"><svg class="i" viewBox="0 0 24 24"><path d="M7 4v16M3.5 16.5 7 20l3.5-3.5M13 6h8M13 11h6M13 16h4"/></svg></button>
+                    <div class="chtools">
+                        <button type="button" id="chMark" aria-pressed="false" aria-label="Mark read up to a chapter" title="Mark read up to a chapter" hidden><svg class="i" viewBox="0 0 24 24"><path d="m4 7 2 2 3.5-4M4 16l2 2 3.5-4M13 7h7M13 16h7"/></svg></button>
+                        <button type="button" id="chSave" aria-label="Save the next chapters for offline" title="Save the next chapters for offline"><svg class="i" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19h14"/></svg></button>
+                        <button type="button" id="chOrder" aria-pressed="false" aria-label="Oldest first" title="Oldest first"><svg class="i" viewBox="0 0 24 24"><path d="M7 4v16M3.5 16.5 7 20l3.5-3.5M13 6h8M13 11h6M13 16h4"/></svg></button>
+                    </div>
                 </div>
                 <div class="ranges" id="ranges" hidden></div>
                 <div id="chList"></div>
@@ -675,8 +715,13 @@ function remember(id, change) {
     all[key] = {read: [], ...old, id: Number(id), ...change, updated: Date.now()};
     if (all[key].read.length > 3000) all[key].read = all[key].read.slice(-3000);
     write(LIB, Object.fromEntries(Object.entries(all).sort((a, b) => b[1].updated - a[1].updated).slice(0, 150)));
+    pushPlace(key);
 }
-function forget(key) { const all = {...library()}; delete all[key]; write(LIB, all); }
+function forget(key) {
+    const all = {...library()}; delete all[key]; write(LIB, all);
+    clearTimeout(pushTimers[key]); delete pushTimers[key];
+    if (owner()) api('/api/place', {id: Number(key), drop: true}).catch(() => {});
+}
 // The page you were on in each chapter.
 function savePos(cid, p, total) {
     const all = read(POS, {});
@@ -706,7 +751,144 @@ async function api(path, body) {
     return data;
 }
 let toastTimer;
-function toast(text) { const b = $('#toast'); b.textContent = text; b.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { b.hidden = true; }, 3400); }
+// A short note at the bottom; `action` ({label, run}) adds one button, such as Undo.
+function toast(text, action = null) {
+    const b = $('#toast');
+    b.replaceChildren(Object.assign(document.createElement('span'), {textContent: text}));
+    if (action) { const x = Object.assign(document.createElement('button'), {type: 'button', textContent: action.label}); x.onclick = () => { b.hidden = true; action.run(); }; b.append(x); }
+    b.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { b.hidden = true; }, action ? 7000 : 3400);
+}
+
+// ---------- who is reading; places kept on the server ----------
+// The owner's places (the library entries above) are kept on the server too, so a phone and a TV continue from the
+// same page. A guest link (and this PC without its token) keeps them on this device only.
+let ME = null;
+const meLoad = api('/api/me').then(d => { ME = d; }).catch(() => { ME = {guest: true}; });
+const owner = () => Boolean(ME && !ME.guest);
+const pushTimers = {};
+function sendPlace(key, keepalive = false) {
+    const e = library()[key];
+    if (!e?.cid || !owner()) return;
+    if (keepalive) fetch('/api/place', {method: 'POST', keepalive: true, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(e)}).catch(() => {});
+    else api('/api/place', e).catch(() => {});
+}
+function pushPlace(key) {
+    if (!owner()) return;
+    clearTimeout(pushTimers[key]);
+    pushTimers[key] = setTimeout(() => { delete pushTimers[key]; sendPlace(key); }, 1500);
+}
+function flushPlaces() { for (const key of Object.keys(pushTimers)) { clearTimeout(pushTimers[key]); delete pushTimers[key]; sendPlace(key, true); } }
+let syncing = null, syncedAt = 0;
+function syncPlaces() {
+    if (syncing) return syncing;
+    return syncing = meLoad.then(() => owner() ? api('/api/places') : null).then(d => {
+        if (!d) return false;
+        syncedAt = Date.now();
+        const all = {...library()}, server = d.places || {}, cleared = d.cleared || 0;
+        let changed = false;
+        for (const [k, mine] of Object.entries(all)) if ((mine.updated || 0) <= cleared) { delete all[k]; changed = true; }
+        for (const [k, s] of Object.entries(server)) {
+            const mine = all[k];
+            if (s.dropped) { if (mine && (mine.updated || 0) <= s.updated) { delete all[k]; changed = true; } continue; }
+            if (!mine || (s.updated || 0) > (mine.updated || 0)) {
+                all[k] = {...s, read: [...new Set([...(mine?.read || []), ...(s.read || [])])].slice(-3000)};
+                changed = true;
+            }
+        }
+        if (changed) write(LIB, Object.fromEntries(Object.entries(all).sort((a, b) => b[1].updated - a[1].updated).slice(0, 150)));
+        for (const [k, mine] of Object.entries(all)) if (mine.cid && (!server[k] || (mine.updated || 0) > (server[k].updated || 0))) pushPlace(k);
+        return changed;
+    }).catch(() => false).finally(() => { syncing = null; });
+}
+function redrawPlaces() {
+    if (currentView === 'home') drawHome();
+    else if (currentView === 'library') showLibrary();
+    else if (currentView === 'manga' && M?.data) drawChapters();
+}
+addEventListener('visibilitychange', () => {
+    if (document.hidden) flushPlaces();
+    else if (Date.now() - syncedAt > 60_000) syncPlaces().then(c => { if (c) redrawPlaces(); });
+});
+addEventListener('pagehide', flushPlaces);
+
+// ---------- offline chapters (web/sw.js does the fetching and serving) ----------
+const OFFLINE = 'manga.offline';
+const offline = () => read(OFFLINE, {});
+const swReady = 'serviceWorker' in navigator && isSecureContext
+    ? navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).catch(() => null) : Promise.resolve(null);
+function swAsk(msg, onProgress) {
+    return swReady.then(reg => new Promise((resolve, reject) => {
+        const sw = reg?.active;
+        if (!sw) { reject(new Error('This browser cannot save chapters for offline reading.')); return; }
+        const ch = new MessageChannel();
+        ch.port1.onmessage = e => { const m = e.data || {}; if (m.type === 'progress') onProgress?.(m); else if (m.type === 'failed') reject(new Error(m.error)); else resolve(m); };
+        sw.postMessage(msg, [ch.port2]);
+    }));
+}
+const pagesUrl = (src, cid, al, saver) => `/api/pages?src=${src}&cid=${encodeURIComponent(cid)}&id=${encodeURIComponent(al)}${saver ? '&saver=1' : ''}`;
+async function saveOffline() {
+    if (!M?.data) return;
+    const show = M, src = M.src, list = chaptersOf(src), saver = prefs().saver;
+    const nx = nextChapter(), start = nx ? list.indexOf(nx.c) : Math.max(0, list.length - 3);
+    const want = list.slice(start, start + 3).filter(c => !offline()[c.id]);
+    const mine = Object.values(offline()).filter(o => o.al === show.id);
+    if (!want.length) {
+        if (mine.length && confirm(`Remove the ${mine.length} chapter${mine.length === 1 ? '' : 's'} of this title saved on this device?`)) { await dropOffline(mine); if (M === show) drawChapters(); }
+        else if (!mine.length) toast('Nothing left to save here.');
+        return;
+    }
+    navigator.storage?.persist?.().catch(() => {});
+    let saved = 0;
+    for (const c of want) {
+        try {
+            const job = {cid: c.id, pages: pagesUrl(src, c.id, show.id, saver), api: [pagesUrl(src, c.id, show.id, saver), chaptersUrl(show.id), '/api/info?id=' + show.id]};
+            const r = await swAsk({type: 'save', job}, m => toast(`Saving Ch. ${chLabel(c)}: page ${m.done} of ${m.total}`));
+            write(OFFLINE, {...offline(), [c.id]: {al: show.id, src, cid: c.id, ch: chLabel(c), title: show.info?.title || '', pages: r.total, saver, at: Date.now()}});
+            saved++;
+            if (M === show) drawChapters();
+        } catch (e) { toast(e.message || 'The chapter could not be saved.'); break; }
+    }
+    if (saved) toast(`Saved ${saved} chapter${saved === 1 ? '' : 's'} for reading offline`);
+}
+async function dropOffline(items) {
+    try { await swAsk({type: 'drop', jobs: items.map(o => ({pages: pagesUrl(o.src, o.cid, o.al, o.saver)}))}); } catch {}
+    const all = offline();
+    for (const o of items) delete all[o.cid];
+    write(OFFLINE, all);
+}
+
+// ---------- AniList: exact progress (with undo) and scores ----------
+async function setProgress(id, ch, status = null, undoable = true) {
+    try {
+        const d = await api('/api/progress', status ? {id, ch, status} : {id, ch});
+        if (!d.changed) { toast(`AniList is already at chapter ${d.progress}`); return; }
+        if (d.dry) { const e = aniEntry(id); if (e) e.progress = d.progress; }
+        else await Promise.all([loadReading(true), loadLists(true)]);
+        sentToAniList.clear();
+        toast(`AniList${d.dry ? ' (dry run)' : ''}: progress ${d.progress}${d.status === 'COMPLETED' ? ' · completed' : ''}`,
+            undoable ? {label: 'Undo', run: () => setProgress(id, d.was ?? 0, d.wasStatus || 'PLANNING', false)} : null);
+        if (M?.id === id && currentView === 'manga') { drawHero(); drawChapters(); }
+    } catch (e) { toast(e.message || 'AniList could not be updated.'); }
+}
+function listEntry(id) {
+    for (const items of Object.values(listsData?.lists || {})) { const e = items.find(x => x.id === id); if (e) return e; }
+    return null;
+}
+async function sendScore(id, score) {
+    try {
+        const d = await api('/api/score', {id, score});
+        toast(score ? `AniList${d.dry ? ' (dry run)' : ''}: scored ${score}` : `AniList${d.dry ? ' (dry run)' : ''}: score cleared`);
+        const e = listEntry(id); if (e) e.mine = score;
+        if (!d.dry) listsAt = 0;
+        return true;
+    } catch (e) { toast(e.message || 'AniList could not be updated.'); return false; }
+}
+document.addEventListener('click', async e => {
+    const b = e.target.closest('[data-score]');
+    if (!b) return;
+    e.preventDefault(); e.stopPropagation();
+    if (await sendScore(R.al, Number(b.dataset.score))) b.parentElement.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+});
 const FORMAT = {MANGA: 'Manga', ONE_SHOT: 'One-shot', NOVEL: 'Novel'};
 const STATUS = {RELEASING: 'Ongoing', FINISHED: 'Finished', NOT_YET_RELEASED: 'Upcoming', CANCELLED: 'Cancelled', HIATUS: 'On hiatus'};
 const SRC_NAME = {md: 'MangaDex', wc: 'Weeb Central'};
@@ -782,7 +964,7 @@ const loadPages = (src, cid, saver, refresh = false) => {
     const k = `pg${src}${cid}${saver ? 1 : 0}`;
     if (refresh) memo.delete(k);
     // The title goes along: a guest may read only chapters of the title's own list.
-    return once(k, src === 'md' ? 8 * 60_000 : 40 * 60_000, () => api(`/api/pages?src=${src}&cid=${encodeURIComponent(cid)}&id=${encodeURIComponent(R.al)}${saver ? '&saver=1' : ''}${refresh ? '&refresh=1' : ''}`));
+    return once(k, src === 'md' ? 8 * 60_000 : 40 * 60_000, () => api(pagesUrl(src, cid, R.al, saver) + (refresh ? '&refresh=1' : '')));
 };
 // What AniList says you have read of a title (any list).
 function aniEntry(id) {
@@ -800,7 +982,8 @@ async function tellAniList(id, ch) {
     try {
         const d = await api('/api/read', {id, ch});
         if (d.changed) {
-            toast(`AniList${d.dry ? ' (dry run)' : ''}: chapter ${ch} read${d.status === 'COMPLETED' ? ' · completed' : ''}`);
+            toast(`AniList${d.dry ? ' (dry run)' : ''}: chapter ${ch} read${d.status === 'COMPLETED' ? ' · completed' : ''}`,
+                {label: 'Undo', run: () => setProgress(id, d.was ?? 0, d.wasStatus || 'PLANNING', false)});
             if (!d.dry) { loadReading(true); listsAt = 0; } else if (had) had.progress = ch;
         }
         return d;
@@ -999,8 +1182,30 @@ $('#browseSort').addEventListener('click', e => { const b = e.target.closest('[d
 $('#browseCountry').addEventListener('click', e => { const b = e.target.closest('[data-country]'); if (b) nav(browseHref(browseSel().sort, b.dataset.country), true); });
 
 // ---------- My list ----------
-const LISTS = [['CURRENT', 'Reading', 'reading'], ['PLANNING', 'Planning', 'planning'], ['COMPLETED', 'Completed', 'completed'], ['PAUSED', 'Paused', 'paused'], ['DROPPED', 'Dropped', 'dropped'], ['HERE', 'This device', 'here']];
-const LIST_COLOR = {CURRENT: '#7fbf8f', PLANNING: '#6b9ce3', COMPLETED: '#9a8ad8', PAUSED: '#d9a657', DROPPED: '#e06c6c', HERE: '#d97757'};
+const LISTS = [['CURRENT', 'Reading', 'reading'], ['PLANNING', 'Planning', 'planning'], ['COMPLETED', 'Completed', 'completed'], ['PAUSED', 'Paused', 'paused'], ['DROPPED', 'Dropped', 'dropped'], ['HERE', 'Places', 'here'], ['HISTORY', 'History', 'history']];
+const LIST_COLOR = {CURRENT: '#7fbf8f', PLANNING: '#6b9ce3', COMPLETED: '#9a8ad8', PAUSED: '#d9a657', DROPPED: '#e06c6c', HERE: '#d97757', HISTORY: '#b8b2a8'};
+const LIBSORT = 'manga.libsort', LIB_SORTS = [['recent', 'Recent'], ['title', 'A–Z'], ['score', 'Score']];
+let histData = null, histAt = 0;
+const loadHistory = () => histData && Date.now() - histAt < 60_000 ? Promise.resolve(histData) : api('/api/history').then(d => { histData = d; histAt = Date.now(); return d; });
+async function drawHistory(q) {
+    let d;
+    try { d = await loadHistory(); } catch (e) { blank($('#libHist'), `<p class="note bad">${esc(e.message)}</p>`); return; }
+    if (currentView !== 'library' || libStatus !== 'HISTORY') return;
+    const s = d.stats;
+    fill($('#libStats'), s ? `<div class="stats">${[[s.week, 'chapters this week'], [s.month, 'chapters in 30 days'], [s.titlesMonth, 'titles in 30 days'], [s.daysMonth, 'days read in 30']].map(([n, t]) => `<div><b>${n}</b><span>${t}</span></div>`).join('')}</div>` : '');
+    let day = '', out = '';
+    for (const i of d.items.filter(i => !q || (i.title || '').toLowerCase().includes(q))) {
+        const when = new Date(i.at * 1000), label = when.toLocaleDateString([], {weekday: 'short', month: 'short', day: 'numeric'});
+        if (label !== day) { day = label; out += `<div class="day">${esc(label)}</div>`; }
+        out += `<a href="/manga/${i.id}" data-nav><span class="t">${esc(i.title || 'AniList ' + i.id)}</span><span class="m">Ch. ${esc(i.ch)} · ${esc(when.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}))}</span></a>`;
+    }
+    fill($('#libHist'), out || `<p class="note">${q ? 'Nothing matches.' : 'Chapters you finish show up here.'}</p>`);
+}
+function offlineNote(show) {
+    const n = Object.keys(offline()).length;
+    $('#offNote').hidden = $('#clearOffline').hidden = !show || !n;
+    $('#offNote').textContent = `${n} chapter${n === 1 ? '' : 's'} saved on this device for reading offline.`;
+}
 let libItems = [], libShown = 0, libStatus = 'CURRENT';
 const readLine = e => `Read ${e.progress}${e.chapters ? ' of ' + e.chapters : ''}`;
 function libCard(s, e) {
@@ -1019,24 +1224,34 @@ async function showLibrary() {
     const grid = $('#libGrid'), want = (new URLSearchParams(location.search).get('s') || 'reading').toLowerCase();
     if (!listsData) { blank($('#libTabs')); blank(grid, skeletons(14)); grid.dataset.key = ''; }
     const d = await loadLists();
+    await meLoad;
     if (currentView !== 'library') return;
     const here = Object.values(library()).filter(x => x.title && x.cid).sort((a, b) => b.updated - a.updated);
-    const count = k => k === 'HERE' ? here.length : (d.lists?.[k] || []).length;
-    const tabs = LISTS.filter(([k]) => k === 'CURRENT' || k === 'HERE' || (d.connected && count(k)));
+    const count = k => k === 'HERE' ? here.length : k === 'HISTORY' ? '' : (d.lists?.[k] || []).length;
+    const tabs = LISTS.filter(([k]) => k === 'HISTORY' ? owner() : k === 'CURRENT' || k === 'HERE' || (d.connected && count(k)));
     libStatus = (tabs.find(t => t[2] === want) || tabs[0])[0];
     if (fill($('#libTabs'), tabs.map(([k, name, slug]) => `<button type="button" role="tab" data-s="${slug}" aria-selected="${k === libStatus}" class="${k === libStatus ? 'on' : ''}" style="--c:${LIST_COLOR[k]}"><i></i>${name}<span>${count(k)}</span></button>`).join(''))) {
         const t = $('#libTabs'), on = t.querySelector('.on'); if (on) t.scrollLeft += on.getBoundingClientRect().left - t.getBoundingClientRect().left - 8;
     }
-    let items = libStatus === 'HERE' ? here : [...(d.lists[libStatus] || [])];
-    if (libStatus === 'CURRENT') {
+    const qText = $('#libFilter').value.trim().toLowerCase(), sort = read(LIBSORT, 'recent'), hist = libStatus === 'HISTORY';
+    fill($('#libSort'), LIB_SORTS.map(([k, n]) => `<button type="button" data-sort="${k}" aria-pressed="${k === sort}">${n}</button>`).join(''));
+    $('#libSort').hidden = hist; grid.hidden = hist; $('#libHist').hidden = $('#libStats').hidden = !hist;
+    if (hist) { grid.dataset.key = ''; $('#libNote').textContent = ''; $('#clearHistory').hidden = true; offlineNote(false); drawHistory(qText); return; }
+    let items = libStatus === 'HERE' ? [...here] : [...(d.lists[libStatus] || [])];
+    if (qText) items = items.filter(e => (e.title || '').toLowerCase().includes(qText));
+    const scoreOf = e => e.mine || (e.score ? e.score / 10 : 0);
+    if (sort === 'title') items.sort((a, b) => (a.title || '').localeCompare(b.title || ''));
+    else if (sort === 'score') items.sort((a, b) => scoreOf(b) - scoreOf(a));
+    else if (libStatus === 'CURRENT') {
         const behind = e => e.latest?.n != null ? Math.floor(Number(e.latest.n)) - e.progress : -1;
         items.sort((a, b) => ((behind(b) > 0) - (behind(a) > 0)) || b.updatedAt - a.updatedAt);
     }
-    const key = `${libStatus}:${items.length}:${listsAt}:${here.length && here[0].updated}`;
+    const key = `${libStatus}:${items.length}:${listsAt}:${here.length && here[0].updated}:${sort}:${qText}`;
     if (grid.dataset.key !== key) { grid.dataset.key = key; libItems = items; libShown = 0; blank(grid); moreLib(); }
     $('#libNote').textContent = libStatus !== 'HERE' && !d.connected ? 'AniList is not connected in NewsMap.'
-        : items.length ? '' : libStatus === 'HERE' ? 'Nothing read on this device yet.' : 'This list is empty.';
+        : items.length ? '' : qText ? `Nothing here matches “${$('#libFilter').value.trim()}”.` : libStatus === 'HERE' ? 'Nothing read yet.' : 'This list is empty.';
     $('#clearHistory').hidden = libStatus !== 'HERE' || !here.length;
+    offlineNote(libStatus === 'HERE');
 }
 function moreLib() {
     const next = libItems.slice(libShown, libShown + 96);
@@ -1047,7 +1262,21 @@ function moreLib() {
 }
 new IntersectionObserver(es => { if (es[0].isIntersecting && currentView === 'library') moreLib(); }, {rootMargin: '900px'}).observe($('#libMore'));
 $('#libTabs').addEventListener('click', e => { const b = e.target.closest('[data-s]'); if (b) nav('/library' + (b.dataset.s === 'reading' ? '' : '?s=' + b.dataset.s), true); });
-$('#clearHistory').addEventListener('click', () => { if (confirm('Clear what you read on this device? Your AniList lists are not touched.')) { write(LIB, {}); write(POS, {}); showLibrary(); } });
+$('#clearHistory').addEventListener('click', () => {
+    if (!confirm(owner() ? 'Clear your reading places on every device? Your AniList lists and reading history are not touched.' : 'Clear what you read on this device? Your AniList lists are not touched.')) return;
+    for (const k of Object.keys(pushTimers)) { clearTimeout(pushTimers[k]); delete pushTimers[k]; }
+    write(LIB, {}); write(POS, {});
+    if (owner()) api('/api/places/clear', {}).catch(e => toast(e.message));
+    showLibrary();
+});
+$('#clearOffline').addEventListener('click', async () => {
+    if (!confirm('Remove every chapter saved on this device for offline reading?')) return;
+    try { await swAsk({type: 'dropAll'}); } catch {}
+    write(OFFLINE, {}); showLibrary();
+});
+let libTyping = 0;
+$('#libFilter').addEventListener('input', () => { clearTimeout(libTyping); libTyping = setTimeout(showLibrary, 150); });
+$('#libSort').addEventListener('click', e => { const b = e.target.closest('[data-sort]'); if (b) { write(LIBSORT, b.dataset.sort); showLibrary(); } });
 
 // ---------- Search ----------
 let searchRun = 0, typing;
@@ -1114,6 +1343,9 @@ function drawHero() {
     if (m.chapters) chips.push(`<span class="chip">${m.chapters} ch</span>`);
     if (ani) chips.push(`<span class="chip al">AniList · ${ani.progress}${m.chapters ? '/' + m.chapters : ''}</span>`);
     $('#heroChips').innerHTML = chips.join('');
+    const listed = listEntry(M.id);
+    $('#scoreBox').hidden = !(owner() && listed);
+    if (listed) fill($('#heroScore'), [0, ...Array.from({length: 20}, (_, k) => (k + 1) / 2)].map(s => `<option value="${s}"${s === (listed.mine || 0) ? ' selected' : ''}>${s || 'No score'}</option>`).join(''));
     $('#heroDesc').textContent = m.description || '';
     $('#heroDesc').hidden = !m.description;
     $('#heroGenres').textContent = (m.genres || []).join(' · ');
@@ -1136,18 +1368,25 @@ function nextChapter(src = M.src) {
     const c = list.find(x => x.n != null && x.n > base && Math.floor(x.n) > Math.floor(base)) || list.find(x => x.n != null && x.n > base);
     return c ? {c, resume: 0} : null;
 }
-const readHref = (c, p) => `/manga/${M.id}/${M.src}/${c.id}${p ? '?p=' + p : ''}`;
+const readHref = (c, p, src = M.src) => `/manga/${M.id}/${src}/${c.id}${p ? '?p=' + p : ''}`;
+// Where to pick up, in the chosen source; when it has nothing past what was read, the other source's next chapter.
+function nextAny() {
+    const nx = nextChapter();
+    if (nx) return {...nx, src: M.src};
+    const other = M.src === 'md' ? 'wc' : 'md', alt = nextChapter(other);
+    return alt && !alt.first ? {...alt, src: other, switched: true} : null;
+}
 function drawActions() {
     const list = chaptersOf(M.src), main = $('#readMain'), latest = $('#readLatest');
     if (!list.length) { $('#actions').hidden = true; return; }
-    const nx = nextChapter(), last = [...list].reverse().find(c => c.n != null) || list[list.length - 1];
+    const nx = nextAny(), last = [...list].reverse().find(c => c.n != null) || list[list.length - 1];
     if (nx) {
-        main.innerHTML = `${BOOK_ICON}<span>${nx.resume ? 'Continue' : nx.first ? 'Start reading' : 'Read'}</span><small>Ch. ${esc(chLabel(nx.c))}${nx.resume ? ` · p. ${nx.resume}` : ''}</small>`;
-        main.href = readHref(nx.c, nx.resume); main.hidden = false;
+        main.innerHTML = `${BOOK_ICON}<span>${nx.resume ? 'Continue' : nx.first ? 'Start reading' : 'Read'}</span><small>Ch. ${esc(chLabel(nx.c))}${nx.resume ? ` · p. ${nx.resume}` : ''}${nx.switched ? ` · ${esc(SRC_NAME[nx.src])}` : ''}</small>`;
+        main.href = readHref(nx.c, nx.resume, nx.src); main.hidden = false;
     } else {
         main.innerHTML = `${CHECK_ICON}<span>All caught up</span><small>Ch. ${esc(chLabel(last))}</small>`; main.href = readHref(last); main.hidden = false;
     }
-    latest.hidden = !nx || nx.c === last;
+    latest.hidden = !nx || nx.c === last || nx.switched;
     latest.textContent = `Latest · Ch. ${chLabel(last)}`; latest.href = readHref(last);
     $('#actions').hidden = false;
 }
@@ -1170,13 +1409,18 @@ function drawChapters() {
     $('#ranges').hidden = pages < 2;
     fill($('#ranges'), pages < 2 ? '' : Array.from({length: pages}, (_, k) => { const a = list[k * PAGE], b = list[Math.min(list.length, (k + 1) * PAGE) - 1]; return `<button type="button" data-page="${k}" class="${k === M.page ? 'on' : ''}">${esc(chLabel(a))}–${esc(chLabel(b))}</button>`; }).join(''));
     const shown = pages < 2 ? list : list.slice(M.page * PAGE, (M.page + 1) * PAGE);
+    const off = offline();
     fill($('#chList'), shown.map(c => {
         const resume = saved.src === M.src && saved.cid === c.id && !saved.done, isRead = done.has(c);
         const meta = [c.group, c.pages ? `${c.pages} p` : '', ago(c.date)].filter(Boolean).join(' · ');
-        return `<a class="chrow${resume ? ' resume' : isRead ? ' read' : ''}" href="${esc(readHref(c, resume ? saved.p : 0))}" data-nav><b>${c.n == null ? '' : 'Ch. '}${esc(chLabel(c))}</b><span class="t">${esc(c.title || (resume ? `Page ${saved.p} of ${saved.total}` : ''))}</span><span class="m">${esc(meta)}</span></a>`;
+        return `<a class="chrow${resume ? ' resume' : isRead ? ' read' : ''}${off[c.id] ? ' saved' : ''}" data-cid="${esc(c.id)}" href="${esc(readHref(c, resume ? saved.p : 0))}" data-nav><b>${c.n == null ? '' : 'Ch. '}${esc(chLabel(c))}</b><span class="t">${esc(c.title || (resume ? `Page ${saved.p} of ${saved.total}` : ''))}</span><span class="m">${esc(meta)}</span></a>`;
     }).join(''));
-    const ani = aniEntry(M.id);
+    const ani = aniEntry(M.id), savedHere = Object.values(off).filter(o => o.al === M.id).length;
     $('#chCount').textContent = all.length ? `${all.length}${ani ? ` · read ${ani.progress}` : ''}` : '';
+    $('#chMark').hidden = !owner() || readingData?.connected === false || !all.length;
+    $('#chSave').hidden = !all.length && !savedHere;
+    $('#chSave').classList.toggle('on', savedHere > 0);
+    $('#chSave').title = $('#chSave').ariaLabel = savedHere ? `${savedHere} saved for offline (save more, or remove them)` : 'Save the next chapters for offline';
     // A source that found no exact match: let the right title be picked from what it found.
     const cands = src.candidates || [];
     $('#pickBox').hidden = all.length > 0 || !cands.length || M.data?.canPick === false;
@@ -1192,6 +1436,21 @@ function drawChapters() {
 }
 $('#ranges').addEventListener('click', e => { const b = e.target.closest('[data-page]'); if (b) { M.page = Number(b.dataset.page); drawChapters(); } });
 $('#chOrder').addEventListener('click', () => { write(ORDER, read(ORDER, 'desc') === 'desc' ? 'asc' : 'desc'); M.page = null; drawChapters(); });
+$('#chSave').addEventListener('click', saveOffline);
+$('#heroScore').addEventListener('change', e => { if (M) sendScore(M.id, Number(e.target.value)); });
+let marking = false;
+function setMarking(on) { marking = on; $('#chMark').setAttribute('aria-pressed', String(on)); $('#chList').classList.toggle('marking', on); }
+$('#chMark').addEventListener('click', () => { setMarking(!marking); if (marking) toast('Tap a chapter to set AniList to it (read up to there).'); });
+$('#chList').addEventListener('click', e => {
+    if (!marking) return;
+    const a = e.target.closest('.chrow');
+    if (!a) return;
+    e.preventDefault(); e.stopPropagation();
+    const c = chaptersOf(M.src).find(x => x.id === a.dataset.cid);
+    setMarking(false);
+    if (!c || c.n == null) { toast('That chapter has no number to set AniList to.'); return; }
+    setProgress(M.id, Math.floor(c.n));
+}, true);
 $('#srcPick').addEventListener('click', e => {
     const b = e.target.closest('[data-src]');
     if (!b || !M || b.dataset.src === M.src) return;
@@ -1217,8 +1476,8 @@ async function loadMangaChapters(show, refresh = false) {
         drawSources(); drawChapters();
         if (show.go === 'next') {
             show.go = null;
-            const nx = nextChapter();
-            if (nx) nav(readHref(nx.c, nx.resume), true);
+            const nx = nextAny();
+            if (nx) nav(readHref(nx.c, nx.resume, nx.src), true);
         }
     } catch (e) {
         if (M !== show) return;
@@ -1228,6 +1487,7 @@ async function loadMangaChapters(show, refresh = false) {
 async function openManga(id, go) {
     if (M?.id === id) { M.go = go; if (M.data) { drawChapters(); drawHero(); if (go === 'next') loadMangaChapters(M); } return; }
     const show = M = {id, info: null, data: null, src: 'md', page: null, go};
+    setMarking(false);
     for (const el of ['chList', 'heroCover', 'banner', 'relRail', 'recRail', 'srcPick', 'ranges', 'pickList']) blank($('#' + el));
     $('#relBox').hidden = $('#recBox').hidden = $('#pickBox').hidden = $('#ranges').hidden = $('#actions').hidden = true;
     $('#heroChips').innerHTML = ''; $('#heroDesc').textContent = ''; $('#heroGenres').textContent = ''; $('#heroFacts').innerHTML = ''; $('#chCount').textContent = ''; $('#credit').innerHTML = '';
@@ -1253,7 +1513,7 @@ async function openReader(al, src, cid, page) {
     document.documentElement.classList.add('reading');
     $('#v-read').hidden = false;
     if (R.on && R.cid === cid && R.src === src) { if (page) showPage(page - 1); return; }
-    Object.assign(R, {on: true, al, src, cid, pages: null, thumbs: null, page: 0, finished: false, fail: {}, via: {}, run: (R.run || 0) + 1, list: [], idx: -1, ch: null, info: null, ani: null, fromManga: R.fromManga ?? false});
+    Object.assign(R, {on: true, al, src, cid, pages: null, thumbs: null, page: 0, finished: false, fail: {}, via: {}, run: (R.run || 0) + 1, list: [], idx: -1, ch: null, info: null, ani: null, other: [], otherSrc: src === 'md' ? 'wc' : 'md', fromManga: R.fromManga ?? false});
     const run = R.run;
     closeSheets();
     rd.paged.hidden = rd.strip.hidden = true; blank(rd.paged); blank(rd.strip);
@@ -1264,10 +1524,11 @@ async function openReader(al, src, cid, page) {
     const [info, data] = await Promise.all([loadInfo(al).catch(() => null), loadChapters(al).catch(() => null), loadReading()]);
     if (run !== R.run) return;
     R.info = info; R.list = data?.sources?.[src]?.chapters || []; R.idx = R.list.findIndex(c => c.id === cid); R.ch = R.list[R.idx] || null;
+    R.other = data?.sources?.[R.otherSrc]?.chapters || [];
     $('#rName').textContent = info?.title || library()[al]?.title || '';
     $('#rCh').textContent = R.ch ? (R.ch.n == null ? chLabel(R.ch) : `Ch. ${chLabel(R.ch)}`) : '';
     document.title = `${R.ch ? 'Ch. ' + chLabel(R.ch) + ' · ' : ''}${info?.title || 'Manga'} · Manga`;
-    const prev = R.list[R.idx - 1], next = R.list[R.idx + 1];
+    const prev = R.list[R.idx - 1], next = nextOf()?.c;
     $('#rChPrev').disabled = !prev; $('#rChNext').disabled = !next;
     $('#rChPrevN').textContent = prev ? chLabel(prev) : ''; $('#rChNextN').textContent = next ? chLabel(next) : '';
     try {
@@ -1329,12 +1590,26 @@ function layout() {
         buildStrip();
     }
 }
+// The chapter after this one: this source's next, unless it skips numbers the other source has (or this source
+// has nothing further), when the other source's next chapter is read instead.
+function nextOf() {
+    const own = R.list[R.idx + 1], n = R.ch?.n;
+    if (n == null) return own ? {src: R.src, c: own} : null;
+    const want = Math.floor(n) + 1, ahead = x => x.n != null && x.n > n;
+    if (own && (own.n == null || Math.floor(own.n) <= want)) return {src: R.src, c: own};
+    const alt = R.other.find(x => ahead(x) && Math.floor(x.n) <= want) || (!own && R.other.find(ahead));
+    if (alt) return {src: R.otherSrc, c: alt, switched: true};
+    return own ? {src: R.src, c: own} : null;
+}
+const nextHref = (nx, p) => `/manga/${R.al}/${nx.src}/${nx.c.id}${p ? '?p=' + p : ''}`;
 function endCard() {
-    const next = R.list[R.idx + 1], ani = R.ani;
+    const nx = nextOf(), next = nx?.c, ani = R.ani;
+    const scoring = owner() && ani?.status === 'COMPLETED' && !ani.dry;
     const line = ani?.changed ? `AniList${ani.dry ? ' (dry run)' : ''}: chapter ${ani.progress} read${ani.status === 'COMPLETED' ? ' · completed' : ''}` : ani && ani.progress != null ? `AniList is at chapter ${ani.progress}` : '';
     return `<div class="rend" id="rEnd"><h3>${R.ch ? `Chapter ${esc(chLabel(R.ch))} done` : 'End of chapter'}</h3>
         <p>${esc(R.info?.title || '')}</p>${line ? `<div class="al-line">${esc(line)}</div>` : ''}
-        <div class="acts">${next ? `<a class="btn primary" href="${esc(`/manga/${R.al}/${R.src}/${next.id}`)}" data-nav data-replace data-tv-autofocus>${BOOK_ICON}Next · Ch. ${esc(chLabel(next))}</a>` : '<p>That is the latest chapter here.</p>'}
+        ${scoring ? `<p>Your score</p><div class="score" role="group" aria-label="Your score">${Array.from({length: 10}, (_, k) => `<button type="button" data-score="${k + 1}" aria-pressed="${(listEntry(R.al)?.mine || 0) === k + 1}">${k + 1}</button>`).join('')}</div>` : ''}
+        <div class="acts">${next ? `<a class="btn primary" href="${esc(nextHref(nx))}" data-nav data-replace data-tv-autofocus>${BOOK_ICON}Next · Ch. ${esc(chLabel(next))}${nx.switched ? ` · ${esc(SRC_NAME[nx.src])}` : ''}</a>` : '<p>That is the latest chapter here.</p>'}
         <a class="btn" href="/manga/${R.al}" data-back>Chapters</a></div></div>`;
 }
 // Paged: one page filling the space between the bars.
@@ -1365,7 +1640,7 @@ function pageChanged() {
     rd.slider.style.setProperty('--p', (R.pages.length > 1 ? (shown - 1) / (R.pages.length - 1) * 100 : 100) + '%');
     const atStart = R.page <= 0, atEnd = R.page >= total;
     $('#rFirst').disabled = $('#rPrev').disabled = atStart && !R.list[R.idx - 1];
-    $('#rLast').disabled = atEnd; $('#rNext').disabled = atEnd && !R.list[R.idx + 1];
+    $('#rLast').disabled = atEnd; $('#rNext').disabled = atEnd && !nextOf();
     savePos(R.cid, Math.min(R.page + 1, total), total);
     if (!R.finished) remember(R.al, {src: R.src, cid: R.cid, ch: R.ch ? chLabel(R.ch) : '?', n: R.ch?.n ?? null, p: shown, total, done: false});
     const u = new URL(location.href);
@@ -1378,7 +1653,7 @@ function step(by) {
     if (readerMode() === 'strip') { rd.strip.scrollBy({top: by * rd.strip.clientHeight * 0.85, behavior: 'smooth'}); return; }
     const n = R.page + by;
     if (n < 0) { const prev = R.list[R.idx - 1]; if (prev) nav(`/manga/${R.al}/${R.src}/${prev.id}?p=9999`, true); return; }
-    if (n > R.pages.length) { const next = R.list[R.idx + 1]; if (next) nav(`/manga/${R.al}/${R.src}/${next.id}?p=1`, true); return; }
+    if (n > R.pages.length) { const nx = nextOf(); if (nx) nav(nextHref(nx, 1), true); return; }
     showPage(n);
 }
 // Reaching the last page finishes a chapter: noted here, and AniList moves up to it.
@@ -1398,10 +1673,10 @@ async function finished() {
 }
 let prefetched = null;
 function prefetchNext() {
-    const next = R.list[R.idx + 1];
-    if (!next || prefetched === next.id) return;
-    prefetched = next.id;
-    loadPages(R.src, next.id, prefs().saver).then(p => { const im = new Image(); im.referrerPolicy = 'no-referrer'; im.src = p.pages[0]; }).catch(() => {});
+    const nx = nextOf();
+    if (!nx || prefetched === nx.c.id) return;
+    prefetched = nx.c.id;
+    loadPages(nx.src, nx.c.id, prefs().saver).then(p => { const im = new Image(); im.referrerPolicy = 'no-referrer'; im.src = p.pages[0]; }).catch(() => {});
 }
 // Long strip: every page in one column; pages load as they come near.
 let stripObs = null, stripRaf = 0, lastY = 0;
@@ -1474,7 +1749,7 @@ $('#rNext').addEventListener('click', () => step(1));
 $('#rFirst').addEventListener('click', () => showPage(0));
 $('#rLast').addEventListener('click', () => showPage(R.pages ? R.pages.length - 1 : 0));
 $('#rChPrev').addEventListener('click', () => { const c = R.list[R.idx - 1]; if (c) nav(`/manga/${R.al}/${R.src}/${c.id}`, true); });
-$('#rChNext').addEventListener('click', () => { const c = R.list[R.idx + 1]; if (c) nav(`/manga/${R.al}/${R.src}/${c.id}`, true); });
+$('#rChNext').addEventListener('click', () => { const nx = nextOf(); if (nx) nav(nextHref(nx), true); });
 rd.slider.addEventListener('input', () => showPage(Number(rd.slider.value) - 1));
 // The page grid (DoujinVault's thumbnail wall) and the settings
 const sheetOpen = () => !$('#rGrid').hidden || !$('#rSet').hidden;
@@ -1627,6 +1902,9 @@ railArrows();
 dragScroll($('#libTabs'));
 if (!history.state) history.replaceState({y: 0, n: 0}, '');
 render();
+syncPlaces().then(c => { if (c) redrawPlaces(); });
+// Owner-only controls (mark read, score, history) appear once it is known who is reading.
+meLoad.then(() => { if (currentView === 'manga' && M?.info) { drawHero(); if (M.data) drawChapters(); } else if (currentView === 'library') showLibrary(); });
 </script>
 <script>
 // Ctrl+click (Cmd+click on a Mac) on the page itself, not on a link, button, card or field: the next of the three

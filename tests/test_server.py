@@ -1,0 +1,351 @@
+"""Tests for server.py: AniList progress rules, places and history, alerts, the page policy and owner-only routes.
+
+Runs against a throwaway data folder with no database (SPHERE_PG=off: the JSON-file fallback) and never reaches
+AniList, the sources or a webhook (each is replaced by a stub). From the repo root:
+
+    "$LOCALAPPDATA/Programs/Python/Python313/python.exe" -m unittest discover -s tests
+"""
+import base64
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = Path(tempfile.mkdtemp(prefix="manga-test-"))
+os.environ.update(SPHERE_PG="off", MANGAVIEWER_DATA=str(DATA), SPHERE_LOG_STDOUT="1",
+                  MANGAVIEWER_ANILIST_FILE=str(DATA / "no-anilist.json"), NEWSMAP_DIR=str(DATA),
+                  SPHERE_AUTH_DIR=str(DATA), MANGAVIEWER_ALERT_WEBHOOK="")
+os.environ.pop("DATABASE_URL", None)
+os.environ.pop("DATABASE_POOL_URL", None)
+sys.path.insert(0, str(ROOT))
+import server  # noqa: E402
+
+MD_CHAPTER = "0b5c3a1e-1111-4222-8333-444455556666"
+WC_CHAPTER = "01J0ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+class FakeAniList:
+    """Stands in for anilist_as_user: one title's list entry, and every mutation sent."""
+
+    def __init__(self, progress=0, status=None, chapters=None, media_status="RELEASING"):
+        self.progress, self.status, self.chapters, self.media_status = progress, status, chapters, media_status
+        self.sent = []
+
+    def __call__(self, query, variables):
+        if query.startswith("mutation"):
+            self.sent.append(dict(variables))
+            self.progress = variables.get("progress", self.progress)
+            self.status = variables.get("status", self.status)
+            return {"SaveMediaListEntry": {"progress": self.progress, "status": self.status,
+                                           "score": variables.get("scoreRaw", 0) / 10}}
+        entry = {"status": self.status, "progress": self.progress} if self.status else None
+        return {"Media": {"chapters": self.chapters, "status": self.media_status, "mediaListEntry": entry}}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.saved = server.anilist_as_user, server.DRY_RUN
+        server.DRY_RUN = False
+        for kv in (server.PLACES, server.HISTORY, server.ALERTS, server.sources):
+            kv.data.clear()
+
+    def tearDown(self):
+        server.anilist_as_user, server.DRY_RUN = self.saved
+
+    def fake(self, **kw):
+        server.anilist_as_user = FakeAniList(**kw)
+        return server.anilist_as_user
+
+
+class MarkRead(Base):
+    def test_never_moves_progress_down(self):
+        al = self.fake(progress=10, status="CURRENT")
+        got = server.mark_read(1, 5)
+        self.assertFalse(got["changed"])
+        self.assertEqual(al.sent, [])
+
+    def test_moves_up_and_reports_what_it_was(self):
+        al = self.fake(progress=3, status="PAUSED")
+        got = server.mark_read(1, 4)
+        self.assertEqual(al.sent, [{"m": 1, "progress": 4, "status": "CURRENT"}])
+        self.assertEqual((got["was"], got["wasStatus"]), (3, "PAUSED"))
+
+    def test_stops_at_the_count_and_completes_a_finished_title(self):
+        al = self.fake(progress=8, status="CURRENT", chapters=10, media_status="FINISHED")
+        server.mark_read(1, 12)
+        self.assertEqual(al.sent[-1], {"m": 1, "progress": 10, "status": "COMPLETED"})
+
+    def test_refuses_a_chapter_far_past_the_latest_listed(self):
+        self.fake(progress=1, status="CURRENT")
+        server.sources.update("1", latest={"n": "20"})
+        with self.assertRaises(server.Problem):
+            server.mark_read(1, 20 + server.CHAPTER_SLACK + 1)
+
+    def test_rejects_odd_chapters(self):
+        self.fake()
+        for bad in (0, -1, True, 1.5, "3", 100001):
+            with self.assertRaises(server.Problem):
+                server.mark_read(1, bad)
+
+
+class SetProgress(Base):
+    def test_can_move_down(self):
+        al = self.fake(progress=40, status="CURRENT")
+        got = server.set_progress(1, 12)
+        self.assertEqual(al.sent, [{"m": 1, "progress": 12, "status": "CURRENT"}])
+        self.assertEqual(got["was"], 40)
+
+    def test_undo_puts_the_old_status_back(self):
+        al = self.fake(progress=10, status="COMPLETED", chapters=10, media_status="FINISHED")
+        server.set_progress(1, 7, "PAUSED")
+        self.assertEqual(al.sent[-1], {"m": 1, "progress": 7, "status": "PAUSED"})
+
+    def test_zero_on_a_planned_title_stays_planned(self):
+        al = self.fake(progress=0, status=None)
+        server.set_progress(1, 0)
+        self.assertEqual(al.sent[-1]["status"], "PLANNING")
+
+    def test_no_change_sends_nothing(self):
+        al = self.fake(progress=5, status="CURRENT")
+        self.assertFalse(server.set_progress(1, 5)["changed"])
+        self.assertEqual(al.sent, [])
+
+    def test_validation(self):
+        self.fake()
+        for ch, status in ((-1, None), (True, None), (1.5, None), (3, "WATCHING"), (3, "")):
+            with self.assertRaises(server.Problem):
+                server.set_progress(1, ch, status)
+
+    def test_dry_run_sends_nothing(self):
+        al = self.fake(progress=2, status="CURRENT")
+        server.DRY_RUN = True
+        self.assertTrue(server.set_progress(1, 9)["dry"])
+        self.assertEqual(al.sent, [])
+
+
+class Score(Base):
+    def test_sends_score_raw(self):
+        al = self.fake(progress=1, status="COMPLETED")
+        server.set_score(1, 8.5)
+        self.assertEqual(al.sent, [{"m": 1, "scoreRaw": 85}])
+
+    def test_refuses_odd_scores(self):
+        self.fake(status="CURRENT")
+        for bad in (-1, 10.5, 7.25, True, "8", None):
+            with self.assertRaises(server.Problem):
+                server.set_score(1, bad)
+
+    def test_needs_a_list_entry(self):
+        self.fake(status=None)
+        with self.assertRaises(server.Problem) as e:
+            server.set_score(1, 7)
+        self.assertEqual(e.exception.status, 409)
+
+
+def place(**kw):
+    base = {"id": 7, "src": "md", "cid": MD_CHAPTER, "ch": "3", "n": 3, "p": 5, "total": 20, "done": False,
+            "read": ["1", "2"], "title": "A title", "cover": "https://example.org/c.jpg", "updated": 1_000}
+    return {**base, **kw}
+
+
+class Places(Base):
+    def test_cleans_what_the_page_sent(self):
+        got = server.clean_place(place(cover="javascript:alert(1)", extra="x", mode="strip", title="t" * 400))
+        self.assertEqual(got["cover"], "")
+        self.assertEqual(got["title"], "")
+        self.assertEqual(got["mode"], "strip")
+        self.assertNotIn("extra", got)
+
+    def test_refuses_unknown_chapters(self):
+        for bad in (place(src="xx"), place(cid="../etc"), place(src="wc", cid=MD_CHAPTER), place(id=True), place(updated=0)):
+            with self.assertRaises(server.Problem):
+                server.clean_place(bad)
+        self.assertEqual(server.clean_place(place(src="wc", cid=WC_CHAPTER))["cid"], WC_CHAPTER)
+
+    def test_newer_wins_and_read_chapters_merge(self):
+        server.save_place(place(updated=2_000, p=9, read=["1", "2", "3"]))
+        got = server.save_place(place(updated=1_500, p=2, read=["4"]))   # an older device catching up
+        self.assertEqual(got["p"], 9)
+        self.assertEqual(got["read"], ["1", "2", "3", "4"])
+
+    def test_finishing_a_chapter_is_noted_once(self):
+        server.save_place(place(updated=2_000, done=True))
+        server.save_place(place(updated=2_001, done=True))   # the same chapter sent again
+        items = server.history()["items"]
+        self.assertEqual([(i["id"], i["ch"]) for i in items], [(7, "3")])
+
+    def test_a_dropped_entry_is_not_brought_back_by_an_older_copy(self):
+        server.save_place(place(updated=1_000))
+        server.drop_place(7)
+        self.assertEqual(server.save_place(place(updated=1_000))["dropped"], True)
+        self.assertTrue(server.all_places()["7"]["dropped"])
+        later = server._now_ms() + 10_000
+        self.assertNotIn("dropped", server.save_place(place(updated=later)))
+
+    def test_clearing_refuses_older_entries(self):
+        server.save_place(place(updated=1_000))
+        server.clear_places()
+        self.assertEqual(server.all_places(), {})
+        self.assertEqual(server.save_place(place(updated=1_000)), {})
+        self.assertGreater(server.cleared_at(), 1_000)
+
+
+class History(Base):
+    def test_counts(self):
+        now = 1_800_000_000
+        for days_ago, ch in ((0, "1"), (2, "2"), (10, "3"), (100, "4")):
+            server.note_history({"id": 1, "ch": ch, "title": "x"}, now=now - days_ago * 86400)
+        stats = server.history(now=now)["stats"]
+        self.assertEqual((stats["week"], stats["month"], stats["year"], stats["total"]), (2, 3, 4, 4))
+
+    def test_the_same_chapter_again_later_counts_again(self):
+        server.note_history({"id": 1, "ch": "1"}, now=1_000_000)
+        self.assertFalse(server.note_history({"id": 1, "ch": "1"}, now=1_000_100))
+        self.assertTrue(server.note_history({"id": 1, "ch": "1"}, now=1_000_000 + server.HISTORY_REPEAT + 1))
+
+
+class Alerts(Base):
+    def test_first_sighting_only_records(self):
+        sent = []
+        self.assertFalse(server.check_alert(5, "T", 10, 12, send=sent.append))
+        self.assertEqual(sent, [])
+
+    def test_a_new_chapter_is_announced_once(self):
+        sent = []
+        server.check_alert(5, "T", 10, 12, send=sent.append)
+        self.assertTrue(server.check_alert(5, "T", 10, 13, send=sent.append))
+        self.assertFalse(server.check_alert(5, "T", 10, 13, send=sent.append))
+        self.assertEqual(len(sent), 1)
+        self.assertIn("chapter 13 (3 unread)", sent[0])
+        self.assertIn("/manga/5?go=next", sent[0])
+
+    def test_nothing_when_already_read(self):
+        sent = []
+        server.check_alert(5, "T", 10, 10, send=sent.append)
+        self.assertFalse(server.check_alert(5, "T", 15, 15, send=sent.append))
+        self.assertEqual(sent, [])
+
+    def test_only_a_discord_webhook_counts(self):
+        good = "https://discord.com/api/webhooks/123456789/" + "a" * 40
+        for value, on in ((good, True), ("https://example.org/api/webhooks/1/x", False), ("", False),
+                          (good.replace("https", "http"), False)):
+            os.environ["MANGAVIEWER_ALERT_WEBHOOK"] = value
+            self.assertEqual(server.alerts_on(), on, value)
+        os.environ["MANGAVIEWER_ALERT_WEBHOOK"] = ""
+
+
+class PagePolicy(unittest.TestCase):
+    def test_crlf_copy_hashes_like_the_browser(self):
+        lf = b"<html><script>\nlet a = 1;\nlet b = 2;\n</script></html>"
+        crlf = lf.replace(b"\n", b"\r\n")
+        want = base64.b64encode(hashlib.sha256(b"\nlet a = 1;\nlet b = 2;\n").digest()).decode()
+        self.assertIn(want, server.app_csp(lf, '"lf"'))
+        self.assertIn(want, server.app_csp(crlf, '"crlf"'))
+
+    def test_the_real_page_has_every_inline_script_hashed(self):
+        raw = (ROOT / "web" / "index.html").read_bytes()
+        csp = server.app_csp(raw, '"real"')
+        self.assertEqual(csp.count("'sha256-"), len(server.INLINE_SCRIPT.findall(raw)))
+
+
+class Routes(Base):
+    """The HTTP routes, on a spare port: this PC without the token is a guest; with it, the owner."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd = server.Server(("127.0.0.1", 0), server.Handler)
+        port = cls.httpd.server_address[1]
+        cls.httpd.hostname = "manga.example"
+        cls.httpd.local_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        cls.httpd.hosts = {cls.httpd.hostname} | cls.httpd.local_hosts
+        cls.httpd.gate = server.Gate()
+        cls.base = f"http://127.0.0.1:{port}"
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def call(self, path, body=None, token=False):
+        headers = {"Accept": "application/json"}
+        if token:
+            headers[server.LOCAL_TOKEN_HEADER] = server.LOCAL_TOKEN
+        data = None
+        if body is not None:
+            data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
+        req = urllib.request.Request(self.base + path, data=data, headers=headers, method="POST" if body is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, r.headers, r.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.headers, e.read()
+
+    def test_a_guest_changes_nothing(self):
+        self.fake(progress=1, status="CURRENT")
+        for path, body in (("/api/read", {"id": 1, "ch": 2}), ("/api/progress", {"id": 1, "ch": 0}),
+                           ("/api/score", {"id": 1, "score": 5}), ("/api/place", place()), ("/api/places/clear", {})):
+            self.assertEqual(self.call(path, body)[0], 403, path)
+        self.assertEqual(server.anilist_as_user.sent, [])
+        self.assertEqual(server.PLACES.data, {})
+
+    def test_a_guest_sees_no_places_or_history(self):
+        server.save_place(place())
+        server.note_history({"id": 1, "ch": "1"})
+        self.assertEqual(json.loads(self.call("/api/places")[2]), {"places": {}, "cleared": 0})
+        self.assertEqual(json.loads(self.call("/api/history")[2])["items"], [])
+
+    def test_the_owner_keeps_places_and_history(self):
+        status, _, body = self.call("/api/place", place(done=True), token=True)
+        self.assertEqual(status, 200, body)
+        got = json.loads(self.call("/api/places", token=True)[2])
+        self.assertEqual(got["places"]["7"]["cid"], MD_CHAPTER)
+        self.assertEqual(json.loads(self.call("/api/history", token=True)[2])["stats"]["total"], 1)
+        self.assertEqual(self.call("/api/place", {"id": 7, "drop": True}, token=True)[0], 200)
+        self.assertTrue(json.loads(self.call("/api/places", token=True)[2])["places"]["7"]["dropped"])
+
+    def test_the_owner_sets_progress_and_score(self):
+        al = self.fake(progress=9, status="CURRENT")
+        self.assertEqual(self.call("/api/progress", {"id": 3, "ch": 4}, token=True)[0], 200)
+        self.assertEqual(self.call("/api/score", {"id": 3, "score": 7.5}, token=True)[0], 200)
+        self.assertEqual(al.sent, [{"m": 3, "progress": 4, "status": "CURRENT"}, {"m": 3, "scoreRaw": 75}])
+        self.assertEqual(self.call("/api/progress", {"id": "3", "ch": 4}, token=True)[0], 400)
+
+    def test_a_large_place_fits_and_a_huge_body_does_not(self):
+        big = place(read=[str(n) for n in range(3000)])
+        self.assertEqual(self.call("/api/place", big, token=True)[0], 200)
+        self.assertEqual(self.call("/api/progress", {"id": 1, "ch": 1, "pad": "x" * 5000}, token=True)[0], 400)
+
+    def test_the_service_worker_has_its_own_policy(self):
+        status, headers, _ = self.call("/sw.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Security-Policy"], server.SW_CSP)
+        self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
+
+    def test_a_foreign_origin_is_refused(self):
+        # Not "this PC" even with the token, and with no gateway assertion either: not signed in at all.
+        server.save_place(place())
+        req = urllib.request.Request(self.base + "/api/places", headers={"Origin": "https://evil.example",
+                                                                         server.LOCAL_TOKEN_HEADER: server.LOCAL_TOKEN})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req, timeout=10)
+        e.exception.close()
+        self.assertEqual(e.exception.code, 401)
+
+
+def tearDownModule():
+    shutil.rmtree(DATA, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -60,7 +60,13 @@ them in a signed header), so it has no sign-in of its own.
   the width.
 - **Long strip** mode, the default for manhwa and manhua, as a column or full width.
 - A page grid (thumbnail wall), a page slider, and previous / next chapter.
-- The next pages and the next chapter's pages load ahead. Your page in each chapter is remembered on this device.
+- The next pages and the next chapter's pages load ahead. Your page in each chapter is remembered, and for the owner
+  it follows you between devices (a phone and a TV continue from the same page).
+- **Other source when needed**: when the chosen source has nothing past the chapter you finished, or skips numbers the
+  other source has, Next (and the title page's main button) goes to the other source's next chapter.
+- **Offline**: the download button on a title page saves the next three chapters on the device (a service worker,
+  `web/sw.js`, keeps the pages, the chapter list and the page images); saved chapters open with no connection. The
+  button removes them again once everything is saved, and **My list > Places** can remove all of them.
 - MangaDex image quality: original or data saver. Tapping the middle hides the bars.
 - Keys: Left / Right (or `A` / `D`), Space / PgDn and PgUp, Home / End, `[` and `]` for chapters, `G` for the grid,
   Esc to close a sheet or leave the reader.
@@ -69,8 +75,15 @@ them in a signed header), so it has no sign-in of its own.
 - Reaching the last page of a chapter moves AniList progress up to that chapter (`POST /api/read`). It never moves
   progress down. Planned, paused or dropped titles become Reading, and reaching the last chapter of a finished title
   marks it Completed. `--dry-run` logs the change instead of sending it.
-- **My list** (`/library?s=reading|planning|completed|paused|dropped|here`): your AniList manga lists, plus what you
-  have read on this device (`here`).
+- **Mark read up to a chapter**: the check-list button on a title page, then tap a chapter: AniList progress is set
+  to it, down as well as up (`POST /api/progress`). Every progress change, automatic or by hand, shows an **Undo**.
+- **Scores**: your own AniList score from the title page (0 to 10 in halves), and 1 to 10 buttons at the end of the
+  last chapter of a title that became Completed (`POST /api/score`).
+- **My list** (`/library?s=reading|planning|completed|paused|dropped|here|history`): your AniList manga lists, your
+  reading places (`here`), and the **History** of chapters you finished with counts for the last week and month. Every
+  list can be filtered by title and sorted by recent, title or score.
+- **New chapter alerts** (off unless configured): a Discord webhook gets one plain message when a title on the Reading
+  list gets a chapter past both your progress and the last one announced. See `MANGAVIEWER_ALERT_WEBHOOK`.
 
 **TV and install**
 - TV mode through the shared `web/tv.js` (on automatically in TV browsers; `?tv=1` / `?tv=0` forces it for one page
@@ -183,16 +196,22 @@ Everything is set by environment variables; the command-line options above overr
 | `SPHERE_PG` | | `off` = no database; use the JSON file in the data folder |
 | `SPHERE_PG_POOL` | `4` | largest number of pooled connections |
 | `SPHERE_LOG_STDOUT` | | set it to keep the log on stdout (containers). Otherwise, with no console attached, output goes to `<data>/server.log`, moved to `server.log.1` past 2 MB |
+| `MANGAVIEWER_ALERT_WEBHOOK` | | a Discord webhook URL (`https://discord.com/api/webhooks/<id>/<token>`) for new chapter alerts; anything else leaves alerts off. Keep it in a secret |
+| `MANGAVIEWER_ALERT_FILE` | | a file holding that URL instead (a mounted secret) |
 
 ### Storage
 
-PostgreSQL holds two key / JSON-document tables, created by the server's migrations at start (under an advisory lock,
+PostgreSQL holds key / JSON-document tables, created by the server's migrations at start (under an advisory lock,
 recorded in `schema_migrations`):
 
 | Table | Key | Value |
 |---|---|---|
 | `sources` | AniList id | the MangaDex and Weeb Central matches, when they were made, a hand pick, and the latest chapter seen |
 | `image_hosts` | host name | when a Weeb Central chapter last pointed at it (`/img` only fetches from hosts seen in the last 30 days) |
+| `page_reports` | `blocked` | the last report of this page's own script being blocked (see `/healthz`) |
+| `places` | AniList id | the owner's place in a title (source, chapter, page, chapters finished, the page's `updated` time); a removed one leaves `{dropped: true}`; key `_cleared` holds when all were cleared |
+| `history` | `log` | `{"items": [...]}`: the last 2000 chapters finished (title, chapter, source, unix time) |
+| `alerts` | AniList id | `{"n": <last chapter announced>}` (the row lock keeps two pods from announcing it twice) |
 
 If the database can't be reached, `/healthz` answers 503 and requests that need it answer 503; the pool keeps
 retrying in the background. If `sources.json` was already imported (renamed `sources.before-postgres.json`) and no
@@ -224,11 +243,19 @@ All answers are JSON unless noted. "Session" means a valid gateway assertion, or
 | GET | `/api/chapters?id=[&md=][&wc=][&refresh=1]` | session | both sources' matches, candidates and chapter lists. `md` (UUID) and `wc` (ULID) pick a source title and `refresh` looks again: owner only |
 | GET | `/api/pages?src=md\|wc&cid=&id=[&saver=1]` | session | page and thumbnail URLs for one chapter. Guests must give the title `id`, and the chapter must be in that title's list |
 | GET | `/img?u=<url>` | session | relays one page image from an allowed host (see [Security notes](#security-notes)) |
-| POST | `/api/read` | owner | body `{"id": <AniList id>, "ch": <chapter>}`: moves AniList progress up; returns `{progress, status, changed}` |
+| GET | `/sw.js` | session | the service worker, with its own CSP (`connect-src 'self' https:` to save page images) |
+| GET | `/api/places` | owner | `{places: {<id>: entry}, cleared}`; guests get none |
+| GET | `/api/history` | owner | `{items, stats: {week, month, year, total, titlesMonth, daysMonth}}`; guests get none |
+| POST | `/api/read` | owner | body `{"id": <AniList id>, "ch": <chapter>}`: moves AniList progress up; returns `{progress, status, changed, was, wasStatus}` |
+| POST | `/api/progress` | owner | body `{"id", "ch"[, "status"]}`: sets progress to exactly `ch` (down too); `status` puts an old status back (undo) |
+| POST | `/api/score` | owner | body `{"id", "score"}`: 0 to 10 in steps of 0.5 (0 clears); the title must be on a list |
+| POST | `/api/place` | owner | body: one place entry (merged: the newer `updated` wins, finished chapters are joined), or `{"id", "drop": true}`. Up to 64 KB |
+| POST | `/api/places/clear` | owner | clears every place (not the history) |
 
 </details>
 
-POST bodies are JSON, at most 4096 bytes. A POST whose `Origin` is not this site's host is refused with 403.
+POST bodies are JSON, at most 4096 bytes (64 KB for `/api/place`). A POST whose `Origin` is not this site's host is
+refused with 403.
 
 ## Access model
 
@@ -272,8 +299,10 @@ SPHERE_PG=off MANGAVIEWER_DATA=./data python server.py --port 8800 --dry-run
 
 - There is no build step: edit `web/index.html` and reload. Files are served with a strong ETag and re-read when they
   change on disk; the CSP hash follows automatically.
-- There is no automated test suite in this repo. A `--dry-run` copy on a spare port with `SPHERE_PG=off` is the safe
-  way to try changes against live sources without touching AniList or the shared database.
+- Tests: `python -m unittest discover -s tests` (standard library only). They run on a throwaway data folder with no
+  database, and stub out AniList and the webhook, so they never touch live data. The pre-push hook runs them.
+- A `--dry-run` copy on a spare port with `SPHERE_PG=off` is the safe way to try changes against live sources without
+  touching AniList or the shared database (`--dry-run` also logs alerts instead of sending them).
 - `sphere_auth.py`, `sphere_kit.py` and `web/tv.js` are generated from a shared upstream copy (see the header line in
   each). Don't edit them here.
 - If the whole process freezes for 10 seconds or more, every thread's stack is written to the log.
@@ -335,9 +364,12 @@ for the container deployment, so it refuses to run without `-Force`.
 ├── sphere_kit.py      shared helpers: atomic JSON writes, /healthz body (generated, do not edit)
 ├── web/
 │   ├── index.html     the single-page app (HTML, CSS and script in one file)
+│   ├── sw.js          service worker: offline shell and saved chapters
 │   ├── tv.js          shared TV / remote-control support (generated, do not edit)
 │   ├── manifest.json  web app manifest
 │   └── icon.svg       site icon
+├── tests/
+│   └── test_server.py unittest suite (no database, no network)
 ├── scripts/
 │   └── install.ps1    Windows scheduled task (fallback copy)
 ├── requirements.txt   hash-pinned dependencies
