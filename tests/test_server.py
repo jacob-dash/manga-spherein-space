@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -331,6 +332,17 @@ class Routes(Base):
         self.assertEqual(status, 200)
         self.assertEqual(headers["Content-Security-Policy"], server.SW_CSP)
         self.assertTrue(headers["Content-Type"].startswith("text/javascript"))
+
+    def test_every_stylesheet_the_page_links_is_served(self):
+        # The page links its shared stylesheets: each must be a route, asked again on every load (no stale copy).
+        links = re.findall(r'<link rel="stylesheet" href="([^"]+)">', (ROOT / "web" / "index.html").read_text("utf-8"))
+        self.assertEqual(links, ["/sphere-ui.css", "/sphere-media.css"])
+        for path in links:
+            status, headers, body = self.call(path)
+            self.assertEqual(status, 200, path)
+            self.assertTrue(headers["Content-Type"].startswith("text/css"), path)
+            self.assertEqual(headers["Cache-Control"], "no-cache", path)
+            self.assertEqual(body, (ROOT / "web" / path.lstrip("/")).read_bytes(), path)
 
     def test_a_foreign_origin_is_refused(self):
         # Not "this PC" even with the token, and with no gateway assertion either: not signed in at all.

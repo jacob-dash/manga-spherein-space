@@ -21,7 +21,7 @@ function apiKey(url) {
 }
 
 self.addEventListener('install', e => {
-    e.waitUntil(caches.open(SHELL).then(c => c.addAll(['/', '/tv.js', '/icon.svg', '/manifest.json'])).catch(() => {}).then(() => self.skipWaiting()));
+    e.waitUntil(caches.open(SHELL).then(c => c.addAll(['/', '/tv.js', '/sphere-ui.css', '/sphere-media.css', '/icon.svg', '/manifest.json'])).catch(() => {}).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', e => {
     e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k.startsWith('manga-') && !KEEP.has(k)).map(k => caches.delete(k))))
@@ -53,8 +53,12 @@ self.addEventListener('fetch', e => {
                 {status: 503, headers: {'Content-Type': 'application/json'}})));
             return;
         }
-        if (['/tv.js', '/icon.svg', '/manifest.json'].includes(url.pathname)) {
-            e.respondWith(fetch(req).catch(() => caches.open(SHELL).then(c => c.match(url.pathname)).then(r => r || Response.error())));
+        if (['/tv.js', '/sphere-ui.css', '/sphere-media.css', '/icon.svg', '/manifest.json'].includes(url.pathname)) {
+            // Kept fresh like the page itself, so an offline page and its stylesheets come from the same version.
+            e.respondWith(fetch(req).then(r => {
+                if (r.ok) { const copy = r.clone(); caches.open(SHELL).then(c => c.put(url.pathname, copy)); }
+                return r;
+            }).catch(() => caches.open(SHELL).then(c => c.match(url.pathname)).then(r => r || Response.error())));
         }
         return;
     }
