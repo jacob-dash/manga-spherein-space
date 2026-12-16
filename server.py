@@ -132,7 +132,10 @@ OPEN = {   # served without a session
     "/manifest.json": (WEB / "manifest.json", "application/manifest+json"),
     "/icon.svg": (WEB / "icon.svg", "image/svg+xml"),
     "/tv.js": (WEB / "tv.js", "text/javascript"),
+    "/sphere-ui.css": (WEB / "sphere-ui.css", "text/css"),   # shared theme tokens (auth-spherein-space/clients)
+    "/sphere-media.css": (WEB / "sphere-media.css", "text/css"),   # browse UI shared with anime, manga and west
 }
+REVALIDATE = {"/tv.js", "/sphere-ui.css", "/sphere-media.css"}   # change with the page: always asked again (ETag), never stale
 # The service worker (offline chapters): served to anyone signed in, never cached by the browser's HTTP cache.
 # Its own policy lets it fetch page images from the sources (https:) when the page asks it to save a chapter.
 SW_FILE = WEB / "sw.js"
@@ -1957,7 +1960,7 @@ class Handler(BaseHTTPRequestHandler):
             return html(message_page("Manga", "Sign in with spherein.space to read and keep your AniList up to date.",
                                      "/.sphere/login", "Sign in with spherein.space"), 401)
         if path in OPEN and method != "POST":
-            return self.file(*OPEN[path], *(("no-cache",) if path == "/tv.js" else ()))
+            return self.file(*OPEN[path], *(("no-cache",) if path in REVALIDATE else ()))
         if not user:
             if method == "POST":
                 self.body()

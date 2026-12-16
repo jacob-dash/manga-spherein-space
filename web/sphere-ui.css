@@ -1,0 +1,42 @@
+/* Generated from auth-spherein-space/clients/sphere-ui.css. Do not edit in place: change the canonical file and run npm run clients:sync there. */
+/* sphere-ui.css: the shared warm theme for *.spherein.space sites.
+   Source of truth: auth-spherein-space/clients/sphere-ui.css. Every site copy is written by `npm run clients:sync`
+   (listed in clients/consumers.json); never edit a copy. Link it before the site's own stylesheet so a site can
+   override a token locally (keep such overrides few, and say why next to them).
+
+   Tokens only, plus the one base rule every site already had. Component styles stay in each site (or in a
+   family layer such as sphere-media.css / sphere-panel.css) because the sites differ in detail on purpose. */
+:root {
+  /* surfaces, darkest to lightest */
+  --bg: #1b1a18;
+  --panel: #22211e;
+  --panel-2: #2a2926;
+  --hover: #33312d;
+  --line: #3a3834;
+  --line-2: #4a4742;
+  --ring: rgba(236, 232, 225, .12);
+
+  /* text */
+  --text: #ece8e1;
+  --text-2: #b8b2a8;
+  --muted: #8a847a;
+
+  /* accent */
+  --accent: #d97757;
+  --accent-2: #e48a6c;
+  --accent-soft: rgba(217, 119, 87, .16);
+  --accent-surface: #493026;
+  --on-accent: #1b1a18;
+
+  /* states */
+  --ok: #7fbf8f;
+  --warn: #d9a657;
+  --bad: #e06c6c;
+  --info: #8fb3c9;
+
+  --shadow: 0 12px 40px rgba(0, 0, 0, .5);
+  --font: ui-sans-serif, -apple-system, "Segoe UI", Inter, Roboto, "Helvetica Neue", sans-serif;
+  --mono: ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
