@@ -18,8 +18,9 @@ They are turned away (None) unless the site asks for them with guests=True, and 
 must check is_guest(who) before anything a guest shouldn't do.
 
 Needs the `cryptography` package. The public key is %LOCALAPPDATA%\sphere-auth\signing.pub
-(SPHERE_AUTH_PUBLIC_KEY_FILE overrides); the gateway writes a new one on every start, so it is
-read again whenever the file's modification time changes. No key file: always None.
+(SPHERE_AUTH_PUBLIC_KEY_FILE overrides); it is read again whenever the file's modification time
+or size changes. A read that fails or finds no key keeps the last good keys (retried after 5 s).
+No key file: always None. Clocks: an assertion is taken up to 30 s past its exp (CLOCK_SLACK).
 
 The file may hold several PEM public keys (at most 8), one after the other: an assertion signed by
 any of them is accepted. That is how the gateway's signing key is replaced without a moment where
@@ -36,8 +37,13 @@ from pathlib import Path
 HEADER = "x-sphere-auth"
 
 _lock = threading.Lock()
-_cache = {}  # path -> (mtime_ns, [keys])
+_cache = {}  # path -> {"stamp": (mtime_ns, size), "ok", "keys", "at"}
 _MAX_KEYS = 8
+KEY_RETRY_S = 5.0
+_clock = time.monotonic  # for the key retry; tests replace it
+# Seconds an assertion is still taken past its exp, and may be issued ahead of this clock: the
+# gateway's clock (WSL) and the site's (Windows) drift apart.
+CLOCK_SLACK = 30
 _PEM = re.compile(rb"-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----", re.S)
 
 
@@ -67,21 +73,38 @@ def keys_from_pem(data):
 
 
 def _public_keys():
+    """The keys in the key file. A read that fails, comes up short of the file's size, or finds no
+    key is never cached as the answer: the last good keys stay in use and the file is read again
+    after KEY_RETRY_S (or at once when its time or size changes). Only a missing file drops them."""
     f = _key_file()
+    name = str(f)
     try:
-        m = f.stat().st_mtime_ns
-    except OSError:
+        st = f.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except (FileNotFoundError, NotADirectoryError):
+        with _lock:
+            _cache.pop(name, None)
         return []
+    except OSError:  # EBUSY and the like: try reading anyway, below
+        st, stamp = None, None
+    t = _clock()
     with _lock:
-        c = _cache.get(str(f))
-        if c and c[0] == m:
-            return c[1]
-        try:
-            keys = keys_from_pem(f.read_bytes())
-        except Exception:  # unreadable: no keys
-            keys = []
-        _cache[str(f)] = (m, keys)
-        return keys
+        c = _cache.get(name)
+        if c and c["stamp"] == stamp and (c["ok"] or abs(t - c["at"]) < KEY_RETRY_S):
+            return c["keys"]
+        keys = []
+        if st is not None:
+            try:
+                data = f.read_bytes()
+                if len(data) == st.st_size:
+                    keys = keys_from_pem(data)
+            except Exception:  # unreadable this time
+                keys = []
+        if keys:
+            _cache[name] = {"stamp": stamp, "ok": True, "keys": keys}
+        else:
+            _cache[name] = {"stamp": stamp, "ok": False, "keys": c["keys"] if c else [], "at": t}
+        return _cache[name]["keys"]
 
 
 def _b64(s):
@@ -144,10 +167,63 @@ def identity(token, host, now=None, guests=False, expect_host=None):
     if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (exp, iat)):
         return None
     # The gateway mints them for 60 s: anything claiming to live much longer was not made by it.
-    if not (exp >= now and iat <= now + 30 and exp <= now + 120 and exp - iat <= 120):
+    if not (exp >= now - CLOCK_SLACK and iat <= now + CLOCK_SLACK and exp <= now + 120 and exp - iat <= 120):
         return None
     if not isinstance(p.get("amr"), list):
         return None
     if not guests and is_guest(p):
         return None
     return p
+
+
+# ---------- api.<domain> opt-in (api_routes) ----------
+# The API gateway calls a site as the key's owner with amr ["api"] (["api", "write"] for a write the
+# key was allowed to make). A site that wants to answer some of those lists them:
+#     API_ROUTES = ["/api/stats", "/api/items", "POST /api/items/*/skip"]
+#     if not amr_allows(who, request.method, request.path, API_ROUTES): ...refuse...
+# - A plain path is GET (and HEAD) only. A method in front ("POST /x") allows that method, and only
+#   when amr also has "write".
+# - "*" stands for exactly one path segment of letters, digits, "_" or "-" (1 to 128 of them), so
+#   nothing like "..", "%2e" or "%2f" can stand in for it. Anything else must match exactly,
+#   compared against the path the site routes on (no query string, no trailing-slash tidying).
+# - Everything not listed still needs a security key: amr "hwk" and no "api". An API assertion
+#   never counts as a security-key session, whatever else its amr says.
+# With no api_routes this is the plain "signed in with a security key" check.
+_API_SEGMENT = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_API_ENTRY = re.compile(r"(?:([A-Za-z]+)\s+)?(/\S*)")
+
+
+def _amr(p):
+    amr = p.get("amr") if isinstance(p, dict) else None
+    return amr if isinstance(amr, list) else None
+
+
+def is_api(p):
+    """True when the payload is the API gateway calling for an API key (amr has "api")."""
+    return "api" in (_amr(p) or [])
+
+
+def api_route_matches(entry, method, path):
+    m = _API_ENTRY.fullmatch(str(entry or "").strip())
+    if not m:
+        return False
+    want, have = (m.group(1) or "GET").upper(), str(method or "").upper()
+    if not (have == want or (want == "GET" and have == "HEAD")):
+        return False
+    a, b = m.group(2).split("/"), str(path or "").split("?")[0].split("/")
+    return len(a) == len(b) and all(
+        (_API_SEGMENT.fullmatch(y) is not None) if x == "*" else x == y for x, y in zip(a, b))
+
+
+def amr_allows(p, method="GET", path="", api_routes=()):
+    """True when this verified payload may make this request: a security-key session ("hwk"), or the
+    API gateway on a route listed in api_routes (see above)."""
+    amr = _amr(p)
+    if amr is None:
+        return False
+    if "api" not in amr:
+        return "hwk" in amr
+    if str(method or "").upper() not in ("GET", "HEAD") and "write" not in amr:
+        return False
+    routes = [api_routes] if isinstance(api_routes, str) else list(api_routes or ())
+    return any(api_route_matches(e, method, path) for e in routes)
