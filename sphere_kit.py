@@ -8,8 +8,12 @@ Standard library only.
                                    os.replace, retried while Windows holds the target
     write_json(path, value, pretty=False)   compact UTF-8 JSON through write_atomic
     read_json(path, default=None)  parsed value, or default when the file is missing or unreadable
+    read_json_state(path)          (state, value, copy): state "ok", "missing", "corrupt" or "unreadable". A corrupt
+                                   file is left in place and copied once to <file>.bad-<mtime ms>, so the app can
+                                   write a fresh one without losing it
     gzip_old(dir, exts=..., utc=False)   gzip finished log files (not written since midnight, local or UTC); a plain
-                                   file written after its .gz is appended to it as another gzip member, never over it
+                                   file written after its .gz is added to it as another gzip member: the old .gz and
+                                   the new member go to a temp file that replaces it, so a failure leaves it intact
     read_lines(path)               lines of a .jsonl or .jsonl.gz file
     health(ok=True, **extra)       the /healthz body: {"ok": ..., **extra}
     now_ms(), iso(ms)              storage timestamps are integer ms; wire timestamps are ISO 8601 UTC
@@ -28,6 +32,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -69,12 +74,35 @@ def write_json(path, value, pretty: bool = False) -> None:
     write_atomic(path, text)
 
 
-def read_json(path, default=None):
+def read_json_state(path):
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return default
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return ("missing", None, None)
+    except OSError:
+        return ("unreadable", None, None)
+    try:
+        return ("ok", json.loads(raw.decode("utf-8")), None)
+    except ValueError:  # bad JSON or bad UTF-8
+        return ("corrupt", None, _keep_bad_copy(Path(path), raw))
+
+
+def _keep_bad_copy(path: Path, raw: bytes):
+    """Copies a corrupt file to <file>.bad-<mtime ms>, once per version (the same mtime is not copied again)."""
+    try:
+        copy = path.with_name(f"{path.name}.bad-{path.stat().st_mtime_ns // 1_000_000}")
+        if not copy.exists():
+            copy.write_bytes(raw)
+            print(f"sphere-kit: {path} is not valid JSON; kept a copy as {copy}", file=sys.stderr)
+        return str(copy)
+    except OSError:
+        return None
+
+
+def read_json(path, default=None):
+    state, value, _copy = read_json_state(path)
+    return value if state == "ok" else default
 
 
 def gzip_old(directory, exts=(".jsonl", ".log", ".ndjson"), level: int = 6, utc: bool = False) -> int:
@@ -99,10 +127,10 @@ def gzip_old(directory, exts=(".jsonl", ".log", ".ndjson"), level: int = 6, utc:
             with open(e.path, "rb") as f:
                 gz = gzip.compress(f.read(), compresslevel=level)
             if os.path.exists(e.path + ".gz"):
-                with open(e.path + ".gz", "ab") as out:
-                    out.write(gz)
-            else:
-                write_atomic(e.path + ".gz", gz)
+                # Old members + the new one into a temp file that replaces the .gz: never appended in place.
+                with open(e.path + ".gz", "rb") as old:
+                    gz = old.read() + gz
+            write_atomic(e.path + ".gz", gz)
             os.utime(e.path + ".gz", (st.st_atime, st.st_mtime))
             os.unlink(e.path)
             done += 1

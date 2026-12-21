@@ -119,6 +119,10 @@ class Db:
     def migrate(self):
         """Applies the migrations not yet recorded, under the app's session advisory lock (direct connection)."""
         with psycopg.connect(self.direct_url, autocommit=True, connect_timeout=5) as c:
+            # The role's lock_timeout (5 s) and statement_timeout (15 s) would end the wait for another copy that is
+            # migrating, or a long migration. This connection is used for nothing else and closed after.
+            c.execute("set lock_timeout = '120s'")
+            c.execute("set statement_timeout = 0")
             c.execute("select pg_advisory_lock(%s)", (self.lock_id,))
             try:
                 c.execute("create table if not exists schema_migrations "
