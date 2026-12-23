@@ -29,6 +29,7 @@ os.environ.pop("DATABASE_URL", None)
 os.environ.pop("DATABASE_POOL_URL", None)
 sys.path.insert(0, str(ROOT))
 import server  # noqa: E402
+import sphere_search  # noqa: E402
 
 MD_CHAPTER = "0b5c3a1e-1111-4222-8333-444455556666"
 WC_CHAPTER = "01J0ABCDEFGHJKMNPQRSTVWXYZ"
@@ -242,6 +243,150 @@ class Alerts(Base):
             os.environ["MANGAVIEWER_ALERT_WEBHOOK"] = value
             self.assertEqual(server.alerts_on(), on, value)
         os.environ["MANGAVIEWER_ALERT_WEBHOOK"] = ""
+
+
+def media(al, title, **kw):
+    return {"id": al, "isAdult": False, "format": "MANGA", "type": "MANGA", "title": {"english": title}, **kw}
+
+
+class FakeSearch:
+    def __init__(self, ids):
+        self.ids = ids
+
+    def by_text(self, query, limit=20):
+        return [(i, 1.0) for i in self.ids]
+
+    def like(self, item_id, limit=20):
+        return self.ids
+
+
+class Meaning(Base):
+    """Search by meaning and "More like this": what the page gets, with AniList and the vectors replaced."""
+
+    def setUp(self):
+        super().setUp()
+        self.kept = server.anilist, server.SEARCH
+        self.asked = []
+        server.cache.data.clear()
+
+    def tearDown(self):
+        server.anilist, server.SEARCH = self.kept
+        server.cache.data.clear()
+        super().tearDown()
+
+    def answer(self, ids, **data):
+        def anilist(query, variables, token=None):
+            self.asked.append((query, variables))
+            return data
+        server.anilist, server.SEARCH = anilist, FakeSearch(ids)
+
+    def test_title_matches_come_before_meaning(self):
+        self.answer([5, 6, 1], Page={"media": [media(2, "Bread"), media(1, "Monster Hunt")]},
+                    near={"media": [media(6, "Six"), media(5, "Five"), media(1, "Monster Hunt")]})
+        self.assertEqual([m["id"] for m in server.find("monster")], [1, 2, 5, 6])
+        self.assertEqual(len(self.asked), 1)   # both lists in one AniList request
+
+    def test_a_description_puts_meaning_first(self):
+        self.answer([5, 6], Page={"media": [media(2, "Bread")]}, near={"media": [media(6, "Six"), media(5, "Five")]})
+        self.assertEqual([m["id"] for m in server.find("a boy who bakes for ghosts")], [5, 2, 6])
+
+    def test_filters_hold_for_meaning_too(self):
+        self.answer([5, 6, 7], Page={"media": []}, near={"media": [
+            media(5, "Adult", isAdult=True), media(6, "Novel", format="NOVEL"), media(7, "Fine")]})
+        self.assertEqual([m["id"] for m in server.find("some story about things")], [7])
+        self.assertIn("near: Page(perPage: 50) { media(id_in: $near, type: MANGA, isAdult: false, format_not: NOVEL)", self.asked[0][0])
+
+    def test_without_vectors_the_query_is_the_old_one(self):
+        self.answer([], Page={"media": [media(2, "Bread")]})
+        self.assertEqual([m["id"] for m in server.find("bread")], [2])
+        self.assertNotIn("near", self.asked[0][0])
+        self.assertEqual(self.asked[0][1], {"q": "bread"})
+
+    def test_more_like_this_follows_the_recommendations(self):
+        self.answer([2, 3, 4, 5, 6, 9], Media={**media(9, "Nine"),
+                    "relations": {"edges": [{"relationType": "SEQUEL", "node": media(2, "Sequel")}]},
+                    "recommendations": {"nodes": [{"mediaRecommendation": media(3, "Liked")}]}},
+                    near={"media": [media(6, "Novel", format="NOVEL"), media(5, "Five"), media(4, "Four"), media(3, "Liked"),
+                                    media(2, "Sequel"), media(9, "Nine")]})
+        got = server.info(9)
+        self.assertEqual([m["id"] for m in got["related"]], [2])
+        self.assertEqual([m["id"] for m in got["recommended"]], [3, 4, 5])
+
+    def test_search_is_quiet_without_a_database(self):
+        real = sphere_search.Search(server.DB, lambda *_: None)
+        self.assertEqual((real.by_text("a sad robot"), real.like(1)), ([], []))
+
+    def test_a_failing_search_is_logged_and_left_out(self):
+        said = []
+        real = sphere_search.Search(server.DB, said.append)
+        real.on = lambda: True   # no pool behind it: the query itself fails
+        self.assertEqual(real.by_text("a sad robot"), [])
+        self.assertEqual(len(said), 1)
+
+    def test_a_catalogue_row(self):
+        got = server.catalogue_item({"attributes": {
+            "links": {"al": "77"}, "title": {"ja-ro": "Tabi"}, "altTitles": [{"en": "Journey"}, {"ru": "x"}, {"en": "Tabi"}],
+            "description": {"en": "A walk with [a friend](https://x.example).\n\n---\n**Links:** shop"},
+            "tags": [{"attributes": {"name": {"en": "Drama"}}}]}}, 4)
+        self.assertEqual(got, {"id": 77, "titles": ["Tabi", "Journey"], "body": "A walk with a friend.", "position": 4, "tags": ["Drama"]})
+        self.assertIsNone(server.catalogue_item({"attributes": {"links": None, "description": []}}, 0))
+
+
+class Vectors(unittest.TestCase):
+    def test_the_model_file(self):
+        m = sphere_search.model()
+        self.assertEqual((m.rows, m.dims), (29528, 256))
+        self.assertEqual(m.tokens("Caf\u00e9 na\u00efve!"), m.tokens("cafe naive !"))   # accents and case do not matter
+        self.assertIsNone(m.dense(""))
+
+    def test_near_things_are_nearer(self):
+        dense = sphere_search.model().dense
+        dot = lambda a, b: sum(x * y for x, y in zip(dense(a), dense(b)))  # noqa: E731
+        self.assertGreater(dot("swordsman hunting demons", "a samurai fights monsters"), dot("swordsman hunting demons", "baking bread at school"))
+        self.assertAlmostEqual(dot("one", "one"), 1, places=6)
+
+    def test_sparse_literals(self):
+        dense, sparse, terms = sphere_search.vectors("Dragons and dragon hunting")
+        self.assertEqual(len(terms), 2)   # dragon, hunt
+        self.assertRegex(sparse, r"^\{\d+:[\d.]+,\d+:[\d.]+\}/1000000000$")
+        self.assertEqual(dense.count(","), 255)
+        self.assertIsNone(sphere_search.vectors(""))
+
+
+@unittest.skipUnless(os.environ.get("SEARCH_TEST_DATABASE_URL"), "needs SEARCH_TEST_DATABASE_URL (a throwaway database with vector)")
+class VectorTables(unittest.TestCase):
+    """The indexer and the two queries on a real PostgreSQL. Empties the search tables of that database."""
+
+    def test_index_search_and_resume(self):
+        url = os.environ["SEARCH_TEST_DATABASE_URL"]
+        connect = lambda: server.sphere_pg.psycopg.connect(url, autocommit=True)  # noqa: E731
+
+        class Db:
+            enabled, ready, conn = True, threading.Event(), staticmethod(connect)
+        Db.ready.set()
+        search = sphere_search.Search(Db, print)
+        with connect() as c:
+            c.execute("drop table if exists search_vectors, search_terms, catalog")
+            self.assertEqual(search.by_text("anything"), [])   # no tables yet
+            search.checked = 0
+            self.assertTrue(search.setup(c))
+            rows = [{"id": 1, "titles": ["Blade"], "tags": ["Action"], "body": "A swordsman hunts demons."},
+                    {"id": 2, "titles": ["Bun"], "tags": ["Cooking"], "body": "A girl opens a bakery."},
+                    {"id": 3, "titles": ["Ronin"], "tags": ["Action"], "body": "A samurai fights monsters."}]
+            search.store(c, rows)
+            self.assertEqual(search.build(c, batch=2, rest=0), 3)
+            self.assertEqual(search.build(c, rest=0), 0)   # nothing to do again
+            self.assertEqual(search.by_text("bakery girl")[0][0], 2)
+            self.assertEqual(search.by_text("samurai")[0][0], 3)
+            self.assertEqual(search.like(1, 1), [3])
+            self.assertEqual(search.like(99), [])
+            rows[1]["body"] = "A girl trains dragons."
+            search.store(c, rows)
+            self.assertEqual(search.build(c, rest=0), 1)   # only the changed one
+            self.assertEqual(search.by_text("dragons")[0][0], 2)
+            c.execute("insert into search_vectors select id, 'old', dims, dense, sparse, hash from search_vectors")
+            search.build(c, rest=0)
+            self.assertEqual(c.execute("select array_agg(distinct model) from search_vectors").fetchone()[0], [sphere_search.MODEL])
 
 
 class PagePolicy(unittest.TestCase):

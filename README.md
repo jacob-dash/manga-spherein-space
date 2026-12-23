@@ -199,6 +199,16 @@ Everything is set by environment variables; the command-line options above overr
 | `MANGAVIEWER_ALERT_WEBHOOK` | | a Discord webhook URL (`https://discord.com/api/webhooks/<id>/<token>`) for new chapter alerts; anything else leaves alerts off. Keep it in a secret |
 | `MANGAVIEWER_ALERT_FILE` | | a file holding that URL instead (a mounted secret) |
 
+### Search by meaning
+
+The search box also finds titles by what they are about, and "More like this" goes on with the titles nearest in
+meaning after AniList's recommendations. `server.py --catalogue` (a weekly job; it resumes) reads MangaDex's ten thousand
+most followed safe and suggestive titles that link to AniList into table `catalog` and makes their vectors
+(`sphere_search.py`: static word vectors from [potion-base-8M](https://huggingface.co/minishlab/potion-base-8M), MIT, in
+`search_model.bin`, plus BM25), kept in `search_vectors` with the model's name and dimension. It needs the PostgreSQL
+extension `vector`; without it, or without a database, the site searches AniList by title only, as before. The cards of
+what was found come from AniList under the usual filters (no adult titles, no novels).
+
 ### Storage
 
 PostgreSQL holds key / JSON-document tables, created by the server's migrations at start (under an advisory lock,

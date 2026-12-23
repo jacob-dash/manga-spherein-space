@@ -1197,7 +1197,7 @@ async function showSearch(text) {
         const r = read(RECENT, []);
         $('#recentBox').hidden = !r.length;
         $('#recent').innerHTML = r.map(x => `<button type="button" data-q="${esc(x)}">${esc(x)}</button>`).join('');
-        if (!r.length) note.textContent = 'Search for a manga, manhwa or manhua.';
+        if (!r.length) note.textContent = 'Search by title, or describe the story.';
         return;
     }
     $('#recentBox').hidden = true;
@@ -1208,7 +1208,7 @@ async function showSearch(text) {
         if (run !== searchRun) return;
         $('#searchCount').textContent = d.results.length ? `${d.results.length} result${d.results.length === 1 ? '' : 's'}` : '';
         fill(grid, d.results.map(m => poster(m, {meta: [kindOf(m), m.year, m.chapters ? m.chapters + ' ch' : STATUS[m.mediaStatus]].filter(Boolean).join(' · '), al: Boolean(aniEntry(m.id))})).join(''));
-        note.textContent = d.results.length ? '' : `Nothing on AniList for “${text}”.`;
+        note.textContent = d.results.length ? '' : `Nothing found for “${text}”.`;
         if (d.results.length) rememberSearch(text);
     } catch (e) { if (run === searchRun) { blank(grid); note.textContent = e.message; note.className = 'note bad'; } }
 }
