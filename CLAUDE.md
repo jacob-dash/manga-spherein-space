@@ -31,6 +31,11 @@ Port 8799. Served from k3s (Deployment, 2 replicas) behind the spherein.space ga
 - Never edit `sphere_auth.py`, `sphere_kit.py` or `web/tv.js`: they are generated from the gateway repo's
   `clients/` and checked for drift. Change them there and sync.
 - `sphere_pg.py` is the same file in manga, west and anime: change one, copy it to the other two.
+- `sphere_search.py` and `search_model.bin` (search by meaning) are the same files in manga and anime: change one, copy
+  it to the other. Its tables need the database extension `vector`; the site must keep working without it, so they are
+  never part of the migrations. Changing the model or how texts are made means a new `MODEL` name, then a
+  `server.py --catalogue` run.
+- AniList's terms forbid collecting its data: the search catalogue comes from MangaDex only.
 - `requirements.txt` is hash-pinned; regenerate the hashes (see its header) instead of loosening a pin.
 - Loopback POSTs need the `X-Manga-Token` local token; without it a request from this PC is a guest. Keep it that way,
   and keep refusing "this PC" when `Origin` is foreign or `Sec-Fetch-Site` is not same-origin/none.

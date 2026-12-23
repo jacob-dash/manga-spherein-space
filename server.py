@@ -126,6 +126,7 @@ sys.path.insert(0, str(ROOT))
 from sphere_auth import identity as sphere_identity  # noqa: E402
 from sphere_kit import build_info, health, write_json  # noqa: E402
 import sphere_pg  # noqa: E402
+import sphere_search  # noqa: E402
 
 WEB = ROOT / "web"
 OPEN = {   # served without a session
@@ -548,10 +549,16 @@ def clean(items):
 
 
 def find(q):
+    """Titles by name (AniList) and by what they are about (the catalogue, sphere_search.py). The cards of both come
+    in one AniList request, under the same filters."""
     def make():
-        query = f"""query ($q: String) {{ Page(page: 1, perPage: 30) {{ media(search: $q, type: MANGA, sort: SEARCH_MATCH,
-          isAdult: false, format_not: NOVEL) {{ {MEDIA} }} }} }}"""
-        return clean([shape(m) for m in anilist(query, {"q": q})["Page"]["media"]])
+        near = [i for i, _ in SEARCH.by_text(q, 24)]
+        query = f"""query ($q: String{', $near: [Int]' if near else ''}) {{ Page(page: 1, perPage: 30) {{ media(search: $q, type: MANGA, sort: SEARCH_MATCH,
+          isAdult: false, format_not: NOVEL) {{ {MEDIA} }} }}
+          {f'near: Page(perPage: 50) {{ media(id_in: $near, type: MANGA, isAdult: false, format_not: NOVEL) {{ {MEDIA} }} }}' if near else ''} }}"""
+        data = anilist(query, {"q": q, **({"near": near} if near else {})})
+        about = {m["id"]: m for m in clean([shape(m) for m in (data.get("near") or {}).get("media") or []])}
+        return sphere_search.blend(q, clean([shape(m) for m in data["Page"]["media"]]), [about[i] for i in near if i in about])
     return cache.get(("find", q.lower()), 900, make)
 
 
@@ -577,6 +584,7 @@ SMALL = "id type format isAdult startDate { year } averageScore title { romaji e
 INFO_EXTRA = f"""staff(perPage: 6, sort: RELEVANCE) {{ edges {{ role node {{ name {{ full }} }} }} }}
   relations {{ edges {{ relationType node {{ {SMALL} }} }} }}
   recommendations(sort: RATING_DESC, perPage: 14) {{ nodes {{ mediaRecommendation {{ {SMALL} }} }} }}"""
+MORE_LIKE_THIS = 20   # titles in the row: AniList's recommendations (up to 14), then the nearest in meaning
 RELATION_ORDER = ["PREQUEL", "SEQUEL", "PARENT", "SIDE_STORY", "SPIN_OFF", "ALTERNATIVE", "ADAPTATION", "SUMMARY", "OTHER"]
 
 
@@ -588,9 +596,13 @@ def small(m, kind=""):
 
 
 def info(anilist_id):
-    """One title, with its related titles and AniList's recommendations."""
+    """One title, with its related titles, and AniList's recommendations followed by the titles nearest in meaning."""
     def make():
-        raw = anilist(f"query ($id: Int) {{ Media(id: $id, type: MANGA) {{ {MEDIA} {INFO_EXTRA} }} }}", {"id": anilist_id}).get("Media")
+        near = SEARCH.like(anilist_id, 30)
+        data = anilist(f"""query ($id: Int{', $near: [Int]' if near else ''}) {{ Media(id: $id, type: MANGA) {{ {MEDIA} {INFO_EXTRA} }}
+          {f'near: Page(perPage: 50) {{ media(id_in: $near, type: MANGA, isAdult: false, format_not: NOVEL) {{ {SMALL} }} }}' if near else ''} }}""",
+                       {"id": anilist_id, **({"near": near} if near else {})})
+        raw = data.get("Media")
         if not raw or raw.get("isAdult"):
             raise Problem(404, "That title was not found.")
         m = shape(raw)
@@ -600,6 +612,10 @@ def info(anilist_id):
         m["related"] = [small(e["node"], e["relationType"].replace("_", " ").title()) for e in edges][:16]
         m["recommended"] = [small(n["mediaRecommendation"]) for n in (raw.get("recommendations") or {}).get("nodes") or []
                             if n.get("mediaRecommendation") and not n["mediaRecommendation"].get("isAdult")][:14]
+        shown = {i["id"] for i in m["related"] + m["recommended"]} | {m["id"]}
+        about = {n["id"]: small(n) for n in (data.get("near") or {}).get("media") or []
+                 if not n.get("isAdult") and n.get("format") != "NOVEL"}
+        m["recommended"] += [about[i] for i in near if i in about and i not in shown][:MORE_LIKE_THIS - len(m["recommended"])]
         staff = {}
         for e in (raw.get("staff") or {}).get("edges") or []:
             role, name = (e.get("role") or "").split(" (")[0], ((e.get("node") or {}).get("name") or {}).get("full")
@@ -871,9 +887,11 @@ def set_score(media_id, score):
 
 DB = sphere_pg.Db("manga", ROOT, [sphere_pg.kv_table_sql("sources"), sphere_pg.kv_table_sql("image_hosts"),
                                    sphere_pg.kv_table_sql("page_reports"), sphere_pg.kv_table_sql("places"),
-                                   sphere_pg.kv_table_sql("history"), sphere_pg.kv_table_sql("alerts")],
+                                   sphere_pg.kv_table_sql("history"), sphere_pg.kv_table_sql("alerts"),
+                                   sphere_pg.kv_table_sql("search_state")],
                   lambda text: Problem(503, text), log, STATE)
 sources = sphere_pg.KV(DB, "sources", "sources.json")
+SEARCH = sphere_search.Search(DB, log)   # find by meaning, "More like this"; quietly nothing without its tables
 
 
 def latest_of(entries):
@@ -1012,6 +1030,70 @@ def md_updates():
         media = media_batch(list(found)[:50])
         return [{**media[i], **found[i]} for i in found if i in media and media[i]["format"] != "NOVEL" and not media[i]["adult"]][:30]
     return cache.get("md-updates", 900, make)
+
+
+# ---- the search catalogue ----
+# What "find by meaning" knows: MangaDex's ten thousand most followed safe and suggestive titles that link to AniList
+# (AniList's terms forbid collecting its data, so it is only asked for the cards of what was found). Made by a weekly
+# job of its own (server.py --catalogue); a page a second, one database connection, and a run that was stopped goes on
+# where it was.
+CATALOGUE_TITLES = 10_000   # as far as MangaDex lets one listing be paged
+CATALOGUE_STATE = sphere_pg.KV(DB, "search_state")
+
+
+def catalogue_item(m, position):
+    """A MangaDex record as a catalogue row, or None when it has no AniList id."""
+    a = m.get("attributes") or {}
+    al = str((a.get("links") or {}).get("al") or "")
+    return {"id": int(al), "position": position, **sphere_search.mangadex_text(a)} if digits(al) else None
+
+
+def catalogue_page(offset, waits=(5, 30, 120)):
+    """A hundred MangaDex records, most followed first; a refused or failed page is asked for again a few times."""
+    for wait in (*waits, None):
+        try:
+            return md_get("/manga", {"limit": 100, "offset": offset, "order[followedCount]": "desc",
+                                     "contentRating[]": ["safe", "suggestive"]}).get("data") or []
+        except (Problem, Upstream) as e:
+            if wait is None:
+                raise
+            log(f"[search] MangaDex page at {offset}: {e}; again in {wait} s")
+            time.sleep(wait)
+
+
+def build_catalogue(titles=CATALOGUE_TITLES, rest=1.0):
+    """Reads the catalogue from MangaDex and makes the vectors that are missing. Returns what it did."""
+    if not DB.enabled or not DB.ready.wait(timeout=60):
+        raise SystemExit(f"no database ({DB.problem or 'not configured'})")
+    with sphere_pg.psycopg.connect(DB.direct_url, autocommit=True, connect_timeout=5, application_name="manga-catalogue") as c:
+        c.execute("set statement_timeout = '60s'")
+        if not c.execute("select pg_try_advisory_lock(%s, 2)", (DB.lock_id & 0x7FFFFFFF,)).fetchone()[0]:
+            raise SystemExit("another catalogue run is going on")
+        if not SEARCH.setup(c):
+            raise SystemExit("the database has no extension vector (the Database resource in the k8s kit)")
+        now = c.execute("select extract(epoch from now())::float8").fetchone()[0]
+        state = CATALOGUE_STATE.get("crawl") or {}
+        if now - state.get("began", 0) > 86400:   # a run stopped less than a day ago goes on, else a new one
+            state = {"began": now, "next": 0}
+        for offset in range(state["next"], titles, 100):
+            found = catalogue_page(offset)
+            items = {}
+            for n, m in enumerate(found):   # the first (most followed) record of an AniList title stands for it
+                if (item := catalogue_item(m, offset + n)) and item["id"] not in items:
+                    items[item["id"]] = item
+            earlier = {r[0] for r in c.execute("select id from catalog where id = any(%s) and position < %s and "
+                                               "updated_at >= to_timestamp(%s)", (list(items), offset, state["began"]))}
+            SEARCH.store(c, [i for i in items.values() if i["id"] not in earlier])
+            state["next"] = offset + 100
+            CATALOGUE_STATE.put("crawl", state)
+            if len(found) < 100:
+                break
+            time.sleep(rest)
+        CATALOGUE_STATE.put("crawl", {})
+        done = {"vectors": SEARCH.build(c),
+                "titles": c.execute("select count(*) from search_vectors").fetchone()[0]}
+    log(f"[search] catalogue: {json.dumps(done)}")
+    return done
 
 
 # ---- Weeb Central ----
@@ -2146,7 +2228,12 @@ def main():
                         help="address to listen on (0.0.0.0 in the cluster)")
     parser.add_argument("--import-legacy", metavar="DIR",
                         help="import sources.json from DIR into PostgreSQL (idempotent), then exit")
+    parser.add_argument("--catalogue", action="store_true",
+                        help="read the search catalogue from MangaDex and make its vectors, then exit (resumes)")
     args = parser.parse_args()
+    if args.catalogue:
+        build_catalogue()
+        return
     if args.import_legacy:
         print(json.dumps(sphere_pg.import_legacy(DB, {"sources.json": sources}, args.import_legacy, log)))
         return

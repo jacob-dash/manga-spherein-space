@@ -1,2 +1,3 @@
 # Hook scripts run under sh: keep them LF on every checkout.
 .githooks/* text eol=lf
+*.bin binary

@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_
 WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --require-hashes --only-binary=:all: -r requirements.txt && rm -rf /root/.cache
-COPY server.py sphere_auth.py sphere_kit.py sphere_pg.py ./
+COPY server.py sphere_auth.py sphere_kit.py sphere_pg.py sphere_search.py search_model.bin ./
 COPY web ./web
 RUN python -m compileall -q /app
 USER 10001:10001
