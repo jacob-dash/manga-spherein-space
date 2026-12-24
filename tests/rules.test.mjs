@@ -62,3 +62,34 @@ test('a chapter that was replaced by another upload is found again by its number
     assert.equal(Rules.position(split, 'gone', {cid: 'gone', n: 4}), 3);
     assert.equal(Rules.following(list, -1, 'md'), null);   // unknown: never "chapter 1 is next"
 });
+
+const cases = JSON.parse(readFileSync(new URL('./progress-vectors.json', import.meta.url), 'utf8'));
+for (const c of cases.places) test('places: ' + c.name, () => {
+    const got = Rules.mergePlaces(c.mine, {places: c.theirs, cleared: c.cleared || 0}, c.shift || 0, 'phone');
+    const {gone = [], send, elsewhere, changed, ...titles} = c.expect;
+    for (const k of gone) assert.equal(got.all[k], undefined);
+    if (send) assert.deepEqual(got.send, send);
+    if (elsewhere) assert.deepEqual(Object.keys(got.elsewhere), elsewhere);
+    if (changed !== undefined) assert.equal(got.changed, changed);
+    for (const [k, want] of Object.entries(titles)) for (const [f, v] of Object.entries(want)) assert.deepEqual(got.all[k][f], v, `${k}.${f}`);
+    // Taking the same answer in again changes nothing more.
+    const twice = Rules.mergePlaces(got.all, {places: c.theirs, cleared: c.cleared || 0}, c.shift || 0, 'phone');
+    assert.deepEqual(twice.all, got.all);
+});
+for (const c of cases.picks) test('picks: ' + c.name, () => {
+    const got = Rules.mergePicks(c.mine, c.theirs), {send, ...titles} = c.expect;
+    assert.deepEqual(got.send, send);
+    for (const [k, want] of Object.entries(titles)) for (const [f, v] of Object.entries(want)) assert.deepEqual(got.all[k][f], v);
+});
+
+test('what becomes of a report', () => {
+    const v = Rules.verdict;
+    assert.equal(v(200, true), 'done');
+    assert.equal(v(200, false), 'later');   // a sign-in page also answers 200
+    assert.equal(v(0, false), 'later');
+    assert.equal(v(502, false), 'later');   // the tunnel's error page
+    assert.equal(v(401, true), 'later');
+    assert.equal(v(502, true), 'keep');     // AniList is down
+    assert.equal(v(409, true), 'keep');     // AniList has to be connected again
+    assert.equal(v(400, true), 'refused');
+});

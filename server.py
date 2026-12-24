@@ -765,9 +765,10 @@ def _all_lists(account):
 CHAPTER_SLACK = 50   # the sources' latest chapter can lag a little behind the one being read (another source)
 
 
-def mark_read(media_id, chapter):
+def mark_read(media_id, chapter, at=None):
     """Move AniList progress up to this chapter (never down). Planned, paused or dropped titles become
-    Reading; reaching the last chapter of a finished title makes it Completed."""
+    Reading; reaching the last chapter of a finished title makes it Completed. `at` (ms) is when it was finished:
+    one sent late (the device was offline) changes nothing when progress was set by hand after it."""
     if not isinstance(chapter, int) or isinstance(chapter, bool) or not 0 < chapter <= 100000:
         raise Problem(400, "Invalid chapter")
     q = "query ($m: Int) { Media(id: $m, type: MANGA) { chapters status mediaListEntry { status progress } } }"
@@ -777,7 +778,7 @@ def mark_read(media_id, chapter):
     entry = media.get("mediaListEntry") or {}
     progress, current = entry.get("progress") or 0, entry.get("status")
     was = {"was": progress, "wasStatus": current}
-    if progress >= chapter:
+    if progress >= chapter or (at and at < (PROGRESS_SETS.get(str(media_id)) or {}).get("at", 0)):
         return {"progress": progress, "status": current, "changed": False}
     total = media.get("chapters")
     if isinstance(total, int) and total > 0:
@@ -859,6 +860,7 @@ def set_progress(media_id, chapter, status=None):
         log(f"[anilist] dry run: would set {media_id} to exactly chapter {chapter} ({status}; was {progress}, {current or 'not listed'})")
         return {"progress": chapter, "status": status, "changed": True, "dry": True, **was}
     saved = save_entry(media_id, progress=chapter, status=status)
+    PROGRESS_SETS.put(str(media_id), {"at": _now_ms()})
     log(f"[anilist] set {media_id} to chapter {chapter} ({saved.get('status')}; was {progress})")
     return {"progress": saved.get("progress"), "status": saved.get("status"), "changed": True, **was}
 
@@ -889,7 +891,8 @@ def set_score(media_id, score):
 DB = sphere_pg.Db("manga", ROOT, [sphere_pg.kv_table_sql("sources"), sphere_pg.kv_table_sql("image_hosts"),
                                    sphere_pg.kv_table_sql("page_reports"), sphere_pg.kv_table_sql("places"),
                                    sphere_pg.kv_table_sql("history"), sphere_pg.kv_table_sql("alerts"),
-                                   sphere_pg.kv_table_sql("search_state")],
+                                   sphere_pg.kv_table_sql("search_state"), sphere_pg.kv_table_sql("picks"),
+                                   sphere_pg.kv_table_sql("progress_sets")],
                   lambda text: Problem(503, text), log, STATE)
 sources = sphere_pg.KV(DB, "sources", "sources.json")
 SEARCH = sphere_search.Search(DB, log)   # find by meaning, "More like this"; quietly nothing without its tables
@@ -906,7 +909,7 @@ def _record_error(sql, params):
 ERRORS = Errors("manga", _record_error if DB.pool else None, build=build_info(ROOT).get("commit"), root=ROOT,
                 spool=STATE / "errors.spool")
 ERROR_ROUTES = {f"/api/{name}" for name in (
-    "browse", "chapters", "find", "history", "info", "lists", "me", "pages", "place", "places", "places/clear",
+    "browse", "chapters", "find", "history", "info", "lists", "me", "pages", "pick", "place", "places", "places/clear",
     "progress", "read", "reading", "score", "updates")} | {"/", "/login", "/img", "/healthz", "/livez", "/csp-report"}
 
 
@@ -1323,6 +1326,38 @@ def check_pick(kind, al_id, pick):
     return cache.get(("pick", kind, pick, al_id), 86400, make)
 
 
+# The title picked by hand at a source, and the source preferred ("src"), per AniList id: the owner's choice, the same
+# on every device. Table picks: al id -> {"md", "wc", "src", "at": {field: ms}}. Each field's last choice wins by the
+# time it was made, so one sent late does not undo a newer one; null means "back to the automatic match".
+PICKS = sphere_pg.KV(DB, "picks", "picks.json")
+# When AniList progress was last set to an exact chapter by hand: al id -> {"at": ms} (see mark_read).
+PROGRESS_SETS = sphere_pg.KV(DB, "progress_sets", "progress_sets.json")
+PICK_FIELDS = {"md": UUID, "wc": ULID, "src": re.compile("md|wc")}
+
+
+def picks_of(al_id):
+    return {k: v for k, v in (PICKS.get(str(al_id)) or {}).items() if k in PICK_FIELDS}
+
+
+def save_pick(data):
+    media_id = valid_media_id(data.get("id"))
+    new = {k: data[k] for k in PICK_FIELDS if k in data}
+    if not new or any(v is not None and not (isinstance(v, str) and PICK_FIELDS[k].fullmatch(v)) for k, v in new.items()):
+        raise Problem(400, "Unknown title")
+    for kind in ("md", "wc"):
+        if new.get(kind):
+            check_pick(kind, media_id, new[kind])
+    at = event_time(data.get("at"), data.get("clock"))
+
+    def merge(doc):
+        times = doc.setdefault("at", {})
+        for k, v in new.items():
+            if at >= times.get(k, 0):
+                doc[k], times[k] = v, at
+        return dict(doc)
+    return PICKS.change_one(str(media_id), merge)
+
+
 def resolve(kind, al_id, titles, pick):
     """{match, candidates, chapters, error} for one source."""
     key = str(al_id)
@@ -1377,7 +1412,8 @@ def chapters(al_id, titles, picks, force=False, guest=False):
         top = {k: max((counted(c) for c in v["chapters"] if c["n"] is not None), default=-1) for k, v in found.items()}
         prefer = "md" if found["md"]["chapters"] and top["md"] >= top["wc"] else "wc" if found["wc"]["chapters"] else "md"
         latest = max(top.values())
-        if latest >= 0 and not any(picks.values()):
+        chosen = picks_of(al_id)   # what new chapters are told by: the owner's titles, not a guest's automatic ones
+        if latest >= 0 and all(picks.get(k) == chosen.get(k) for k in ("md", "wc")):
             sources.update(str(al_id), latest={"n": label_of(latest), "src": "md" if top["md"] >= top["wc"] else "wc", "at": int(time.time())})
         return {"sources": found, "prefer": prefer}
     return chapter_cache.get(("chapters", al_id, picks.get("md"), picks.get("wc")), 600, make, force,
@@ -1423,7 +1459,7 @@ def warm_later(entries):
 
 def _warm(al_id, titles, progress=0, name=""):
     try:
-        chapters(al_id, titles, {}, force=True, guest=True)   # the guests' share: never in the owner's way
+        chapters(al_id, titles, picks_of(al_id), force=True, guest=True)   # the guests' share: never in the owner's way
         if alerts_on():
             latest = chapter_number(((sources.get(str(al_id)) or {}).get("latest") or {}).get("n"))
             check_alert(al_id, name, progress, latest)
@@ -1436,8 +1472,10 @@ def _warm(al_id, titles, progress=0, name=""):
 # ------------------------------------------------- places and history ----
 # Where the owner is in each title (the page's own "library" entry: source, chapter, page, chapters finished), kept
 # here so a phone and a TV pick up from the same page. Table places: al id -> entry. The newer entry (by its
-# `updated`, the page's clock) wins; finished chapters are merged. Finishing a chapter also adds a line to the
-# reading history (table history, key "log": {"items": [...]}, newest last). The owner's only: guests get neither.
+# `updated`) wins; finished chapters are merged. Finishing a chapter also adds a line to the reading history (table
+# history, key "log": {"items": [...]}, oldest first). The owner's only: guests get neither.
+# Devices send things late (they were offline), twice and out of order, so everything goes by the time it happened:
+# docs/progress.md has the rules.
 
 PLACES = sphere_pg.KV(DB, "places", "places.json")
 HISTORY = sphere_pg.KV(DB, "history", "history.json")
@@ -1445,7 +1483,7 @@ PLACE_READ_MAX = 3000
 PLACES_SHOWN = 150
 HISTORY_MAX = 2000
 HISTORY_REPEAT = 6 * 3600   # the same chapter finished again within this long is one line, not two
-PLACE_BODY_MAX = 65536
+PLACE_BODY_MAX = 262144
 
 
 def _text(value, longest):
@@ -1479,13 +1517,41 @@ def clean_place(data):
            "ch": _text(data.get("ch"), 120) or "?", "title": _text(data.get("title"), 300) or "",
            "cover": _https(data.get("cover")), "banner": _https(data.get("banner")),
            "p": _count(data.get("p"), 10000) or 1, "total": _count(data.get("total"), 10000) or 0, "done": data.get("done") is True}
+    out["updated"] = event_time(updated, data.get("clock"))
+    if _text(data.get("dev"), 16):
+        out["dev"] = data["dev"]
     if data.get("mode") in ("paged", "strip"):
         out["mode"] = data["mode"]
     return out
 
 
+def clean_finished(data):
+    """The chapters finished since the device last got through ([{mark, ch, n, src, at}]), or None from a page that
+    does not send them (one from before 2026-12-25 still open somewhere)."""
+    if not isinstance(data.get("finished"), list):
+        return None
+    out = []
+    for f in data["finished"][-500:]:
+        if isinstance(f, dict) and _text(f.get("ch"), 120) and _count(f.get("at"), 10**14):
+            n = f.get("n")
+            out.append({"ch": f["ch"], "mark": _text(f.get("mark"), 120) or f["ch"], "at": event_time(f["at"], data.get("clock")),
+                        "n": n if isinstance(n, (int, float)) and not isinstance(n, bool) and 0 <= n < 100000 else None,
+                        "src": f.get("src") if f.get("src") in ("md", "wc") else None})
+    return out
+
+
 def _now_ms():
     return int(time.time() * 1000)
+
+
+def event_time(value, clock=None):
+    """When something happened on a device, in this server's time (ms). `clock` is what the device's own clock said as it
+    sent this, so only how long ago matters and a wrong clock changes nothing. Never later than now."""
+    now = _now_ms()
+    at = _count(value, 10**14) or now
+    if _count(clock, 10**14):
+        at += now - clock
+    return max(1, min(at, now))
 
 
 def cleared_at():
@@ -1494,48 +1560,66 @@ def cleared_at():
 
 
 def save_place(data):
-    """Merges one entry into the stored one; returns the stored entry as it now is."""
-    new = clean_place(data)
-    if new["updated"] <= cleared_at():
-        return {}
-    noted = {}
+    return place_update(data)["place"]
+
+
+def place_update(data):
+    """Merges one entry into the stored one. {"place": the stored entry as it now is, "other": the place another
+    device had left there that this one had not heard of (`synced`: the last it saw), or None}."""
+    new, finished, cleared, other = clean_place(data), clean_finished(data), cleared_at(), []
+    born = event_time(data["born"], data.get("clock")) if _count(data.get("born"), 10**14) else None
+    synced = _count(data.get("synced"), 10**14) or 0
+    noted = [{"id": new["id"], "title": new["title"], **{k: f[k] for k in ("ch", "n", "src", "at")}} for f in finished or []]
 
     def merge(doc):
-        if doc.get("dropped") and new["updated"] <= (doc.get("updated") or 0):
-            return dict(doc)   # removed on another device after this entry was made
+        # `cut`: when this title (or everything) was last removed. What a device marked before that stays removed.
+        cut = max(cleared, doc.get("cut") or 0, (doc.get("updated") or 0) if doc.get("dropped") else 0)
+        if new["updated"] <= cut:
+            return dict(doc)
         if doc.get("dropped"):
             doc.clear()
-        read = list(dict.fromkeys([*(doc.get("read") or []), *new["read"]]))[-PLACE_READ_MAX:]
-        finished = new["done"] and not (doc.get("done") and doc.get("cid") == new["cid"])
+        marks = new["read"]
+        if finished is not None and born is not None and born <= cut:
+            marks = [f["mark"] for f in finished if f["at"] > cut]
+        read = list(dict.fromkeys([*(doc.get("read") or []), *marks]))[-PLACE_READ_MAX:]
+        if finished is None and new["done"] and not (doc.get("done") and doc.get("cid") == new["cid"]):
+            noted.append({"id": new["id"], "ch": new["ch"], "n": new["n"], "src": new["src"],
+                          "title": new["title"] or doc.get("title") or "", "at": _now_ms()})
+        if (new.get("dev") and doc.get("dev") and doc["dev"] != new["dev"] and doc["updated"] > synced
+                and (doc["cid"], doc["p"]) != (new["cid"], new["p"])):
+            other.append({k: doc.get(k) for k in ("src", "cid", "ch", "p", "total", "done", "updated")})
         if new["updated"] >= (doc.get("updated") or 0):
             doc.clear()
             doc.update(new)
         doc["read"] = read
-        if finished:
-            noted.update(id=new["id"], ch=new["ch"], n=new["n"], src=new["src"], title=new["title"] or doc.get("title") or "")
+        if cut:
+            doc["cut"] = cut
         return dict(doc)
     stored = PLACES.change_one(str(new["id"]), merge)
-    if noted:
-        note_history(noted)
-    return stored
+    for line in noted:   # history is what was read, whatever became of the place since
+        note_history(line, line.pop("at") / 1000)
+    return {"place": stored if stored.get("id") else {}, "other": other[0] if other else None}
 
 
-def drop_place(media_id):
-    """Leaves a marker, so a device that still has the entry removes it instead of sending it back."""
-    media_id, now = valid_media_id(media_id), _now_ms()
+def drop_place(media_id, at=None, clock=None):
+    """Leaves a marker, so a device that still has the entry removes it instead of sending it back. One sent late
+    (`at`, ms) spares a place that was read on since."""
+    media_id, at = valid_media_id(media_id), event_time(at, clock)
 
     def drop(doc):
-        doc.clear()
-        doc.update(id=media_id, dropped=True, updated=now)
+        if (doc.get("updated") or 0) <= at:
+            doc.clear()
+            doc.update(id=media_id, dropped=True, updated=at)
     PLACES.change_one(str(media_id), drop)
 
 
-def clear_places():
-    now = _now_ms()
+def clear_places(at=None, clock=None):
+    at = event_time(at, clock)
 
     def wipe(data):
-        data.clear()
-        data["_cleared"] = {"updated": now}
+        for k in [k for k, v in data.items() if k != "_cleared" and (v.get("updated") or 0) <= at]:
+            del data[k]
+        data["_cleared"] = {"updated": max(at, (data.get("_cleared") or {}).get("updated") or 0)}
     PLACES.change(wipe)
 
 
@@ -1551,10 +1635,11 @@ def note_history(item, now=None):
 
     def add(doc):
         items = doc.setdefault("items", [])
-        for old in reversed(items[-50:]):
-            if old.get("id") == item["id"] and old.get("ch") == item["ch"] and now - old.get("at", 0) < HISTORY_REPEAT:
+        for old in items:
+            if old.get("id") == item["id"] and old.get("ch") == item["ch"] and abs(now - old.get("at", 0)) < HISTORY_REPEAT:
                 return False
         items.append({**item, "at": now})
+        items.sort(key=lambda i: i.get("at", 0))   # one read offline comes in after later ones
         del items[:-HISTORY_MAX]
         return True
     return HISTORY.change_one("log", add)
@@ -2137,21 +2222,24 @@ class Handler(BaseHTTPRequestHandler):
             # Every change here is the owner's: a guest link (or this PC without the token) changes nothing.
             if path in ("/api/read", "/api/progress", "/api/score") and user.get("guest"):
                 raise Problem(403, "A guest link cannot change AniList.")
-            if path in ("/api/place", "/api/places/clear") and user.get("guest"):
+            if path in ("/api/place", "/api/places/clear", "/api/pick") and user.get("guest"):
                 raise Problem(403, "A guest link keeps its place on its own device only.")
             if path == "/api/read":
-                return self.json(200, mark_read(valid_media_id(data.get("id")), data.get("ch")))
+                return self.json(200, mark_read(valid_media_id(data.get("id")), data.get("ch"),
+                                                event_time(data["at"], data.get("clock")) if data.get("at") else None))
             if path == "/api/progress":
                 return self.json(200, set_progress(valid_media_id(data.get("id")), data.get("ch"), data.get("status")))
             if path == "/api/score":
                 return self.json(200, set_score(valid_media_id(data.get("id")), data.get("score")))
             if path == "/api/place":
                 if data.get("drop") is True:
-                    drop_place(data.get("id"))
-                    return self.json(200, {"dropped": True})
-                return self.json(200, {"place": save_place(data)})
+                    drop_place(data.get("id"), data.get("at"), data.get("clock"))
+                    return self.json(200, {"dropped": True, "now": _now_ms()})
+                return self.json(200, {**place_update(data), "now": _now_ms()})
+            if path == "/api/pick":
+                return self.json(200, {"pick": save_pick(data)})
             if path == "/api/places/clear":
-                clear_places()
+                clear_places(data.get("at"), data.get("clock"))
                 return self.json(200, {"cleared": True})
             return self.json(404, {"error": "Not found"})
 
@@ -2164,8 +2252,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.relay(one("u"))
         if path == "/api/places":
             if user.get("guest"):
-                return self.json(200, {"places": {}, "cleared": 0})
-            return self.json(200, {"places": all_places(), "cleared": cleared_at()})
+                return self.json(200, {"places": {}, "cleared": 0, "picks": {}, "now": _now_ms()})
+            return self.json(200, {"places": all_places(), "cleared": cleared_at(), "picks": PICKS.all(), "now": _now_ms()})
         if path == "/api/history":
             if user.get("guest"):
                 return self.json(200, {"items": [], "stats": None})
@@ -2204,13 +2292,15 @@ class Handler(BaseHTTPRequestHandler):
             picks = {"md": one("md") if UUID.fullmatch(one("md")) else None, "wc": one("wc") if ULID.fullmatch(one("wc")) else None}
             if guest:
                 picks = {"md": None, "wc": None}
+            else:   # the stored choice first: a device that has not heard of it yet asks without it
+                picks.update({k: v for k, v in picks_of(int(one("id"))).items() if k in picks})
             # Always a real, non-adult AniList title (info() refuses others), picked or not. The titles come from
             # AniList, never the request: a made-up title could otherwise store a wrong match for 14 days.
             m = info(int(one("id")))
             titles = [t for t in dict.fromkeys([m["romaji"], m["english"], m["title"]]) if t][:3]
             # A guest reads what is cached (or looks it up once); only the owner can make it look again.
             found = chapters(int(one("id")), titles, picks, one("refresh") == "1" and not guest, guest=guest)
-            return self.json(200, {**found, "canPick": not guest})
+            return self.json(200, {**found, "canPick": not guest, **({} if guest else {"picks": PICKS.get(one("id")) or {}})})
         if path == "/api/pages":
             kind, cid = one("src"), one("cid")
             if kind not in ("md", "wc"):

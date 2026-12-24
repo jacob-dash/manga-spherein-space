@@ -13,6 +13,12 @@ Port 8799. Served from k3s (Deployment, 2 replicas) behind the spherein.space ga
 - The pre-push hook (`.githooks/pre-push`) byte-compiles every tracked `.py` file and runs the tests:
   `sh .githooks/pre-push`. Enable once per clone: `git config privacy-guard.localhooks .githooks`.
   `SPHERE_CHECKS=off git push` skips it.
+- The page's rules for places, chapters and picks are the script `rules` in `web/index.html`, inline on purpose (a rolling
+  update must not mix page and script versions): `node --test tests/rules.test.mjs`. What they mean and why:
+  `docs/progress.md`; as examples: `tests/progress-vectors.json`. Change those first.
+- Reader changes: `python tests/browser/reader.py` (phone, TV remote, offline, hanging connection; Playwright) and
+  `bench.py` next to it for before and after figures. Not in the hook: they take minutes. The page's CSP blocks
+  Playwright's `wait_for_function`: use `Device.wait`.
 - Trying a change: a copy on a spare port with no database and no AniList writes:
   `SPHERE_PG=off MANGAVIEWER_DATA=./data "$LOCALAPPDATA/Programs/Python/Python313/python.exe" server.py --port 8800 --dry-run`.
   Never start anything on 8799 and never point a test copy at the live database.
@@ -47,6 +53,8 @@ Port 8799. Served from k3s (Deployment, 2 replicas) behind the spherein.space ga
   URL. Never put a real webhook in a test or a test copy, and never print it.
 - `web/sw.js` is the service worker: a change there that renames a cache must keep the `manga-` prefix (old ones
   are deleted by that prefix).
+- Whatever must reach the server (`/api/place`, `/api/read`, `/api/pick`) can arrive late, twice or out of order: go by
+  when it happened (`event_time`), never by arrival.
 - Blank-page check: inline scripts are allowed by CSP hash, computed the way browsers do (CRLF turned into LF).
   Never hash raw bytes; images built from a Windows tree carry CRLF. A `/csp-report` sample from one of the
   page's own scripts makes `/healthz` say `ok: false` with `problems` (table `page_reports`, key `blocked`).
