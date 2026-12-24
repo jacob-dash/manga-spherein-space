@@ -590,6 +590,50 @@ html.tv #toast { font-size: 20px; padding: 16px 24px; bottom: 56px; }
 </section>
 <div id="toast" role="status" hidden></div>
 
+<script id="rules">
+// The rules for chapters and reading progress: plain functions, no page, no storage. tests/rules.test.mjs runs this
+// block in node (tests/progress-vectors.json holds the cases); docs/progress.md says why each rule is as it is.
+const Rules = (() => {
+    // ---- one chapter ----
+    // `key`, `abs` and `old` are only on titles whose numbers start again in each volume (server.py, one_per_chapter).
+    const label = c => c.n == null ? (c.title || 'Oneshot') : String(+c.n.toFixed(2)) + (c.key && c.vol ? ` (vol. ${c.vol})` : '');
+    const mark = c => c.key || label(c);        // what it is marked read by
+    const num = c => c.abs ?? c.n ?? null;      // its number as AniList counts chapters
+    const isRead = (c, marks, progress = 0) => marks.has(mark(c)) || (c.old != null && marks.has(c.old))
+        || (num(c) != null && num(c) >= 1 && Math.floor(num(c)) <= progress);
+    // Where to pick up in a source's list: a chapter left mid-way there, else the one after the furthest one read.
+    function pickUp(list, src, saved = {}, progress = 0) {
+        if (!list.length) return null;
+        const at = saved.src === src ? list.find(c => c.id === saved.cid) : null;
+        if (at && !saved.done) return {c: at, resume: saved.p > 1 ? saved.p : 0};
+        const marks = new Set(saved.read || []), split = list.some(c => c.key);
+        const base = Math.max(progress, at && saved.done ? num(at) ?? 0 : saved.done && saved.n != null ? saved.n : 0,
+            ...(split ? list.filter(c => num(c) != null && isRead(c, marks)).map(num) : [...marks].map(Number).filter(Number.isFinite)));
+        if (base <= 0) return {c: list.find(c => c.n != null) || list[0], resume: 0, first: true};
+        const after = list.filter(c => num(c) != null && num(c) > base);
+        const c = after.find(c => Math.floor(num(c)) > Math.floor(base)) || after[0];
+        return c ? {c, resume: 0} : null;
+    }
+    // Where chapter `cid` is in the list. One replaced by another upload since is found by the number it was saved with.
+    function position(list, cid, saved = {}) {
+        const i = list.findIndex(c => c.id === cid);
+        return i < 0 && saved.cid === cid && saved.n != null ? list.findIndex(c => num(c) === saved.n) : i;
+    }
+    // The chapter after list[idx]: this source's next, unless it skips numbers the other source has (or has nothing
+    // further), when the other source's next chapter is read instead.
+    function following(list, idx, src, other = [], otherSrc = '') {
+        if (idx < 0) return null;
+        const own = list[idx + 1], ch = list[idx], n = ch?.n;
+        if (n == null || ch.key) return own ? {src, c: own} : null;   // numbers that restart say nothing about the other source
+        const want = Math.floor(n) + 1, ahead = c => c.n != null && c.n > n;
+        if (own && (own.n == null || Math.floor(own.n) <= want)) return {src, c: own};
+        const alt = other.some(c => c.key) ? null : other.find(c => ahead(c) && Math.floor(c.n) <= want) || (!own && other.find(ahead));
+        if (alt) return {src: otherSrc, c: alt, switched: true};
+        return own ? {src, c: own} : null;
+    }
+    return {label, mark, num, isRead, pickUp, position, following};
+})();
+</script>
 <script>
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
@@ -794,7 +838,7 @@ function ago(iso) {
     if (s < 86400 * 30) return `${Math.round(s / 86400)}d ago`;
     return new Date(t).toLocaleDateString([], {year: 'numeric', month: 'short', day: 'numeric'});
 }
-const chLabel = c => c.n == null ? (c.title || 'Oneshot') : String(+c.n.toFixed(2));
+const chLabel = Rules.label, chNum = Rules.num;
 // AniList serves covers at three widths: /small/ (~100px), /medium/ (~230px), /large/ (~460px).
 const COVER = /\/cover\/(small|medium|large)\//;
 const coverAt = (u, size) => COVER.test(u || '') ? u.replace(COVER, `/cover/${size}/`) : u;
@@ -1218,7 +1262,7 @@ let M = null;
 $('#heroDesc').addEventListener('click', e => e.currentTarget.classList.toggle('open'));
 const readSet = (id) => {
     const set = new Set(library()[id]?.read || []), ani = aniEntry(id);
-    return {has: c => set.has(chLabel(c)) || (ani && c.n != null && c.n >= 1 && Math.floor(c.n) <= ani.progress)};
+    return {has: c => Rules.isRead(c, set, ani?.progress || 0)};
 };
 function drawHero() {
     const m = M.info || {}, saved = library()[M.id] || {}, name = m.title || saved.title || '';
@@ -1253,13 +1297,7 @@ function drawHero() {
 const chaptersOf = src => M?.data?.sources?.[src]?.chapters || [];
 // Where to pick up: a chapter left mid-way here, else the one after AniList's progress (or the last finished here).
 function nextChapter(src = M.src) {
-    const list = chaptersOf(src), saved = library()[M.id] || {}, ani = aniEntry(M.id);
-    if (!list.length) return null;
-    if (saved.src === src && !saved.done) { const c = list.find(x => x.id === saved.cid); if (c) return {c, resume: saved.p > 1 ? saved.p : 0}; }
-    const base = Math.max(ani?.progress || 0, saved.done && saved.n != null ? saved.n : 0, ...(saved.read || []).map(Number).filter(Number.isFinite));
-    if (base <= 0) return {c: list.find(x => x.n != null) || list[0], resume: 0, first: true};
-    const c = list.find(x => x.n != null && x.n > base && Math.floor(x.n) > Math.floor(base)) || list.find(x => x.n != null && x.n > base);
-    return c ? {c, resume: 0} : null;
+    return Rules.pickUp(chaptersOf(src), src, library()[M.id], aniEntry(M.id)?.progress);
 }
 const readHref = (c, p, src = M.src) => `/manga/${M.id}/${src}/${c.id}${p ? '?p=' + p : ''}`;
 // Where to pick up, in the chosen source; when it has nothing past what was read, the other source's next chapter.
@@ -1342,7 +1380,7 @@ $('#chList').addEventListener('click', e => {
     const c = chaptersOf(M.src).find(x => x.id === a.dataset.cid);
     setMarking(false);
     if (!c || c.n == null) { toast('That chapter has no number to set AniList to.'); return; }
-    setProgress(M.id, Math.floor(c.n));
+    setProgress(M.id, Math.floor(chNum(c)));
 }, true);
 $('#srcPick').addEventListener('click', e => {
     const b = e.target.closest('[data-src]');
@@ -1416,7 +1454,7 @@ async function openReader(al, src, cid, page) {
     rMessage('Loading chapter…', {busy: true});
     const [info, data] = await Promise.all([loadInfo(al).catch(() => null), loadChapters(al).catch(() => null), loadReading()]);
     if (run !== R.run) return;
-    R.info = info; R.list = data?.sources?.[src]?.chapters || []; R.idx = R.list.findIndex(c => c.id === cid); R.ch = R.list[R.idx] || null;
+    R.info = info; R.list = data?.sources?.[src]?.chapters || []; R.idx = Rules.position(R.list, cid, library()[al]); R.ch = R.list[R.idx] || null;
     R.other = data?.sources?.[R.otherSrc]?.chapters || [];
     $('#rName').textContent = info?.title || library()[al]?.title || '';
     $('#rCh').textContent = R.ch ? (R.ch.n == null ? chLabel(R.ch) : `Ch. ${chLabel(R.ch)}`) : '';
@@ -1434,7 +1472,7 @@ async function openReader(al, src, cid, page) {
     const pos = read(POS, {})[cid];
     R.page = Math.max(0, Math.min(R.pages.length - 1, (page || (pos && pos.p < (pos.total || 1e9) ? pos.p : 1)) - 1));
     rd.slider.max = R.pages.length; $('#rTotal').textContent = R.pages.length;
-    remember(al, {title: info?.title || library()[al]?.title || '', cover: info?.coverLarge || info?.cover || library()[al]?.cover || '', banner: info?.banner || '', src, cid, ch: R.ch ? chLabel(R.ch) : '?', n: R.ch?.n ?? null, p: R.page + 1, total: R.pages.length, done: false});
+    remember(al, {title: info?.title || library()[al]?.title || '', cover: info?.coverLarge || info?.cover || library()[al]?.cover || '', banner: info?.banner || '', src, cid, ch: R.ch ? chLabel(R.ch) : '?', n: R.ch ? chNum(R.ch) : null, p: R.page + 1, total: R.pages.length, done: false});
     layout();
 }
 function closeReader() {
@@ -1483,17 +1521,7 @@ function layout() {
         buildStrip();
     }
 }
-// The chapter after this one: this source's next, unless it skips numbers the other source has (or this source
-// has nothing further), when the other source's next chapter is read instead.
-function nextOf() {
-    const own = R.list[R.idx + 1], n = R.ch?.n;
-    if (n == null) return own ? {src: R.src, c: own} : null;
-    const want = Math.floor(n) + 1, ahead = x => x.n != null && x.n > n;
-    if (own && (own.n == null || Math.floor(own.n) <= want)) return {src: R.src, c: own};
-    const alt = R.other.find(x => ahead(x) && Math.floor(x.n) <= want) || (!own && R.other.find(ahead));
-    if (alt) return {src: R.otherSrc, c: alt, switched: true};
-    return own ? {src: R.src, c: own} : null;
-}
+const nextOf = () => Rules.following(R.list, R.idx, R.src, R.other, R.otherSrc);
 const nextHref = (nx, p) => `/manga/${R.al}/${nx.src}/${nx.c.id}${p ? '?p=' + p : ''}`;
 function endCard() {
     const nx = nextOf(), next = nx?.c, ani = R.ani;
@@ -1535,7 +1563,7 @@ function pageChanged() {
     $('#rFirst').disabled = $('#rPrev').disabled = atStart && !R.list[R.idx - 1];
     $('#rLast').disabled = atEnd; $('#rNext').disabled = atEnd && !nextOf();
     savePos(R.cid, Math.min(R.page + 1, total), total);
-    if (!R.finished) remember(R.al, {src: R.src, cid: R.cid, ch: R.ch ? chLabel(R.ch) : '?', n: R.ch?.n ?? null, p: shown, total, done: false});
+    if (!R.finished) remember(R.al, {src: R.src, cid: R.cid, ch: R.ch ? chLabel(R.ch) : '?', n: R.ch ? chNum(R.ch) : null, p: shown, total, done: false});
     const u = new URL(location.href);
     u.searchParams.set('p', shown);
     history.replaceState(history.state, '', u.pathname + u.search);
@@ -1553,10 +1581,10 @@ function step(by) {
 async function finished() {
     if (R.finished) return;
     R.finished = true;
-    const run = R.run, label = R.ch ? chLabel(R.ch) : null, saved = library()[R.al] || {};
-    remember(R.al, {src: R.src, cid: R.cid, ch: label || '?', n: R.ch?.n ?? null, p: R.pages.length, total: R.pages.length, done: true, read: label ? [...new Set([...(saved.read || []), label])] : saved.read || []});
+    const run = R.run, label = R.ch ? chLabel(R.ch) : null, mark = R.ch ? Rules.mark(R.ch) : null, saved = library()[R.al] || {};
+    remember(R.al, {src: R.src, cid: R.cid, ch: label || '?', n: R.ch ? chNum(R.ch) : null, p: R.pages.length, total: R.pages.length, done: true, read: mark ? [...new Set([...(saved.read || []), mark])] : saved.read || []});
     prefetchNext();
-    const n = R.ch?.n;
+    const n = R.ch ? chNum(R.ch) : null;
     if (n == null || n < 1) return;
     const res = await tellAniList(R.al, Math.floor(n));
     if (run !== R.run || !res) return;

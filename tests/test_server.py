@@ -153,6 +153,86 @@ class Score(Base):
         self.assertEqual(e.exception.status, 409)
 
 
+def md_row(n, vol, group="A", date="2024-01-01", cid=None, pages=20):
+    """One chapter as MangaDex's feed lists it."""
+    return {"id": cid or f"{group}-{vol}-{n}", "attributes": {
+        "chapter": n, "volume": vol, "title": "", "pages": pages, "externalUrl": None, "readableAt": f"{date}T00:00:00+00:00"},
+        "relationships": [{"type": "scanlation_group", "attributes": {"name": group}}]}
+
+
+class MangaDexChapters(Base):
+    """The list made from MangaDex's feed: one row per chapter, and none lost when each volume starts at 1 again."""
+
+    def setUp(self):
+        super().setUp()
+        self.kept = server.md_get
+
+    def tearDown(self):
+        server.md_get = self.kept
+        super().tearDown()
+
+    def rows(self, *feed):
+        server.md_get = lambda path, params=None: {"data": list(feed), "total": len(feed)}
+        return server._md_chapters("m")
+
+    def test_numbers_that_restart_in_each_volume_keep_every_chapter(self):
+        # As the feed sends them: by number, the volumes mixed. (A real anthology there: 73 chapters, 6 numbers.)
+        got = self.rows(*[md_row(str(n), v) for n in (1, 2, 3) for v in ("2", "1", "10")])
+        self.assertEqual([(r["vol"], r["n"]) for r in got], [(v, n) for v in ("1", "2", "10") for n in (1, 2, 3)])
+        self.assertEqual([r["key"] for r in got[:4]], ["v1:1", "v1:2", "v1:3", "v2:1"])
+        self.assertEqual([r["abs"] for r in got], list(range(1, 10)))   # as AniList counts them
+
+    def test_two_groups_who_did_a_volume_each_lose_nothing(self):
+        got = self.rows(*[md_row(str(n), v, g) for v, g in (("1", "A"), ("2", "B")) for n in (1, 2, 3, 4)])
+        self.assertEqual(len(got), 8)
+
+    def test_extras_and_chapters_without_a_volume_stay_in_order(self):
+        got = self.rows(md_row("0", "2"), md_row("1", "1"), md_row("1", "2"), md_row("1", None), md_row("1.5", "1"), md_row("2", "1"),
+                        md_row("2", "2"), md_row(None, "2", cid="extra"))
+        self.assertEqual([(r["vol"], r["n"]) for r in got],
+                         [("1", 1), ("1", 1.5), ("1", 2), ("2", 0), ("2", 1), ("2", 2), ("2", None), ("", 1)])
+        self.assertEqual([r.get("abs") for r in got], [1, 1.5, 2, 2.5, 3, 4, None, 5])
+
+    def test_numbers_that_go_on_are_as_before(self):
+        # Two groups of one chapter, a volume boundary they disagree about, a missing volume: still one row per number,
+        # with no key of its own, so what was marked read stays read.
+        got = self.rows(md_row("1", "1"), md_row("1", None, "B"), md_row("2", "1"), md_row("3", "1"), md_row("3", "2", "B"),
+                        md_row("4", "2"), md_row("5", "2"), md_row("5", "3", "B"))
+        self.assertEqual([r["n"] for r in got], [1, 2, 3, 4, 5])
+        self.assertTrue(all("key" not in r and "abs" not in r for r in got))
+
+    def test_one_wrong_volume_does_not_split_a_title(self):
+        got = self.rows(*[md_row(str(n), "1") for n in range(1, 6)], md_row("1", "2", "B"), *[md_row(str(n), "2") for n in range(6, 11)])
+        self.assertEqual([r["n"] for r in got], list(range(1, 11)))
+
+    def test_old_read_marks_go_to_the_chapter_that_was_shown(self):
+        # Marks made before were bare numbers. The list then showed one chapter per number: the biggest group's, then
+        # the newest. That row carries the old mark; the ones that were hidden are unread.
+        feed = [md_row("1", "1", date="2024-01-01"), md_row("1", "2", date="2024-06-01"),
+                md_row("2", "1", date="2024-01-02"), md_row("2", "2", date="2024-06-02")]
+        self.assertEqual([r["key"] for r in self.rows(*feed) if r.get("old") == "1"], ["v2:1"])
+        # A volume uploaded later does not take the mark over.
+        later = [*feed, md_row("1", "3", date="2027-02-01"), md_row("2", "3", date="2027-02-02")]
+        got = self.rows(*later)
+        self.assertEqual([r["key"] for r in got if r.get("old") == "1"], ["v2:1"])
+        self.assertEqual([r["key"] for r in got if r.get("old") == "2"], ["v2:2"])
+
+    def test_marks_made_while_a_title_had_one_volume_stay_on_it(self):
+        got = self.rows(md_row("1", "1", date="2027-01-01"), md_row("2", "1", date="2027-01-02"), md_row("1", "2", date="2027-03-01"))
+        self.assertEqual([r["key"] for r in got if r.get("old") == "1"], ["v1:1"])
+
+    def test_the_latest_chapter_is_counted_across_volumes(self):
+        server.md_get = lambda path, params=None: {"data": [md_row(str(n), v) for n in (1, 2, 3) for v in ("1", "2")], "total": 6}
+        kept = server.resolve
+        server.resolve = lambda kind, *_: {"match": None, "candidates": [], "error": None,
+                                           "chapters": server._md_chapters("m") if kind == "md" else []}
+        try:
+            server.chapters(9, ["T"], {}, force=True)
+        finally:
+            server.resolve = kept
+        self.assertEqual(server.sources.get("9")["latest"]["n"], "6")
+
+
 def place(**kw):
     base = {"id": 7, "src": "md", "cid": MD_CHAPTER, "ch": "3", "n": 3, "p": 5, "total": 20, "done": False,
             "read": ["1", "2"], "title": "A title", "cover": "https://example.org/c.jpg", "updated": 1_000}
