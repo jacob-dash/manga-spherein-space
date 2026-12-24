@@ -124,6 +124,7 @@ if not (_console(sys.stdout) and _console(sys.stderr)) and not os.environ.get("S
 
 sys.path.insert(0, str(ROOT))
 from sphere_auth import identity as sphere_identity  # noqa: E402
+from sphere_errors import Errors  # noqa: E402
 from sphere_kit import build_info, health, write_json  # noqa: E402
 import sphere_pg  # noqa: E402
 import sphere_search  # noqa: E402
@@ -892,6 +893,21 @@ DB = sphere_pg.Db("manga", ROOT, [sphere_pg.kv_table_sql("sources"), sphere_pg.k
                   lambda text: Problem(503, text), log, STATE)
 sources = sphere_pg.KV(DB, "sources", "sources.json")
 SEARCH = sphere_search.Search(DB, log)   # find by meaning, "More like this"; quietly nothing without its tables
+
+
+def _record_error(sql, params):
+    if not DB.ready.is_set():
+        raise ConnectionError("not ready")
+    with DB.pool.connection(timeout=3) as c:
+        c.execute(sql, params or None)
+
+
+# Unhandled errors and 500s, one row per distinct problem in the table sphere_errors (sphere_errors.py).
+ERRORS = Errors("manga", _record_error if DB.pool else None, build=build_info(ROOT).get("commit"), root=ROOT,
+                spool=STATE / "errors.spool")
+ERROR_ROUTES = {f"/api/{name}" for name in (
+    "browse", "chapters", "find", "history", "info", "lists", "me", "pages", "place", "places", "places/clear",
+    "progress", "read", "reading", "score", "updates")} | {"/", "/login", "/img", "/healthz", "/livez", "/csp-report"}
 
 
 def latest_of(entries):
@@ -1810,6 +1826,7 @@ class Server(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
             return
+        ERRORS.report(sys.exc_info()[1])
         super().handle_error(request, client_address)
 
 
@@ -1983,6 +2000,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
         except Exception as e:
             log(f"[error] {self.path.split('?')[0]}: {type(e).__name__}: {str(e)[:200]}")
+            path = self.path.split("?")[0]
+            ERRORS.report(e, self.command, path if path in ERROR_ROUTES else "/other", self.headers.get("traceparent"))
             try:
                 self.json(500, {"error": "Something went wrong. Try again."})
             except Exception:
@@ -2245,6 +2264,7 @@ def main():
     server.hosts = {server.hostname} | server.local_hosts
     server.gate = Gate()
     PUBLIC_HOST = server.hostname
+    ERRORS.install().start()
     threading.Thread(target=watch_for_stalls, name="stall-watch", daemon=True).start()
     threading.Thread(target=alert_loop, name="alerts", daemon=True).start()
     if alerts_on():
