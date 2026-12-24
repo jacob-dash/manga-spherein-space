@@ -61,7 +61,8 @@ them in a signed header), so it has no sign-in of its own.
 - **Long strip** mode, the default for manhwa and manhua, as a column or full width.
 - A page grid (thumbnail wall), a page slider, and previous / next chapter.
 - The next pages and the next chapter's pages load ahead. Your page in each chapter is remembered, and for the owner
-  it follows you between devices (a phone and a TV continue from the same page).
+  it follows you between devices (a phone and a TV continue from the same page), also after reading offline. So does a
+  source match picked by hand.
 - **Other source when needed**: when the chosen source has nothing past the chapter you finished, or skips numbers the
   other source has, Next (and the title page's main button) goes to the other source's next chapter.
 - **Offline**: the download button on a title page saves the next three chapters on the device (a service worker,
@@ -254,17 +255,18 @@ All answers are JSON unless noted. "Session" means a valid gateway assertion, or
 | GET | `/api/pages?src=md\|wc&cid=&id=[&saver=1]` | session | page and thumbnail URLs for one chapter. Guests must give the title `id`, and the chapter must be in that title's list |
 | GET | `/img?u=<url>` | session | relays one page image from an allowed host (see [Security notes](#security-notes)) |
 | GET | `/sw.js` | session | the service worker, with its own CSP (`connect-src 'self' https:` to save page images) |
-| GET | `/api/places` | owner | `{places: {<id>: entry}, cleared}`; guests get none |
+| GET | `/api/places` | owner | `{places: {<id>: entry}, cleared, picks, now}`; guests get none |
 | GET | `/api/history` | owner | `{items, stats: {week, month, year, total, titlesMonth, daysMonth}}`; guests get none |
-| POST | `/api/read` | owner | body `{"id": <AniList id>, "ch": <chapter>}`: moves AniList progress up; returns `{progress, status, changed, was, wasStatus}` |
+| POST | `/api/read` | owner | body `{"id": <AniList id>, "ch": <chapter>[, "at", "clock"]}`: moves AniList progress up (`at` = when it was finished, `clock` = the device's time now, for one reported late); returns `{progress, status, changed, was, wasStatus}` |
 | POST | `/api/progress` | owner | body `{"id", "ch"[, "status"]}`: sets progress to exactly `ch` (down too); `status` puts an old status back (undo) |
+| POST | `/api/pick` | owner | a title's hand-picked MangaDex / Weeb Central match and preferred source; the last choice per field wins |
 | POST | `/api/score` | owner | body `{"id", "score"}`: 0 to 10 in steps of 0.5 (0 clears); the title must be on a list |
-| POST | `/api/place` | owner | body: one place entry (merged: the newer `updated` wins, finished chapters are joined), or `{"id", "drop": true}`. Up to 64 KB |
+| POST | `/api/place` | owner | body: one place entry (merged: the newer `updated` wins, finished chapters are joined), or `{"id", "drop": true}`. Up to 256 KB. The rules are in [docs/progress.md](docs/progress.md) |
 | POST | `/api/places/clear` | owner | clears every place (not the history) |
 
 </details>
 
-POST bodies are JSON, at most 4096 bytes (64 KB for `/api/place`). A POST whose `Origin` is not this site's host is
+POST bodies are JSON, at most 4096 bytes (256 KB for `/api/place`). A POST whose `Origin` is not this site's host is
 refused with 403.
 
 ## Access model
@@ -310,7 +312,11 @@ SPHERE_PG=off MANGAVIEWER_DATA=./data python server.py --port 8800 --dry-run
 - There is no build step: edit `web/index.html` and reload. Files are served with a strong ETag and re-read when they
   change on disk; the CSP hash follows automatically.
 - Tests: `python -m unittest discover -s tests` (standard library only). They run on a throwaway data folder with no
-  database, and stub out AniList and the webhook, so they never touch live data. The pre-push hook runs them.
+  database, and stub out AniList and the webhook, so they never touch live data. The pre-push hook runs them, and
+  `node --test tests/rules.test.mjs`: the page's rules for places, chapters and picks (script `rules` in `index.html`).
+- Browser tests: `python tests/browser/reader.py` (needs `playwright` and Chromium): the reader at phone size and with a
+  TV remote, offline, back online and on a connection that hangs, against a real server with invented sources.
+  `python tests/browser/bench.py [<other checkout>]` measures loading, page turns, strip scrolling and memory.
 - A `--dry-run` copy on a spare port with `SPHERE_PG=off` is the safe way to try changes against live sources without
   touching AniList or the shared database (`--dry-run` also logs alerts instead of sending them).
 - `sphere_auth.py`, `sphere_kit.py` and `web/tv.js` are generated from a shared upstream copy (see the header line in
@@ -378,8 +384,13 @@ for the container deployment, so it refuses to run without `-Force`.
 │   ├── tv.js          shared TV / remote-control support (generated, do not edit)
 │   ├── manifest.json  web app manifest
 │   └── icon.svg       site icon
+├── docs/
+│   └── progress.md    the rules for places, chapters read and picks between devices
 ├── tests/
-│   └── test_server.py unittest suite (no database, no network)
+│   ├── test_server.py unittest suite (no database, no network)
+│   ├── rules.test.mjs the page's rules, run in node
+│   ├── progress-vectors.json  the progress rules as examples (run by rules.test.mjs)
+│   └── browser/       reader tests in a real browser, and the benchmark
 ├── scripts/
 │   └── install.ps1    Windows scheduled task (fallback copy)
 ├── requirements.txt   hash-pinned dependencies

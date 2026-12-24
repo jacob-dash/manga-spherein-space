@@ -289,10 +289,11 @@ html.reading header, html.reading nav#tabs { visibility: hidden; }
 #rPaged img { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; }
 #rPaged.width { align-items: flex-start; }
 #rPaged.width img { width: 100%; max-width: 1100px; max-height: none; margin: 0 auto; }
-#rStrip { position: absolute; inset: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--rt) 0 var(--rb); overflow-anchor: auto; transition: padding .2s; }
+#rStrip { position: absolute; inset: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--rt) 0 var(--rb); overflow-anchor: none; transition: padding .2s; }
 #rStrip img { display: block; width: 100%; max-width: var(--sw, 860px); height: auto; margin: 0 auto; }
 #rStrip.full { --sw: 100%; }
 #rStrip img.ld, #rPaged img.ld { min-height: 70vh; min-width: min(100%, 520px); background: var(--panel); }
+#rStrip.sized img.ld { min-height: 0; aspect-ratio: var(--page); }
 #rStrip img.bad, #rPaged img.bad { min-height: 30vh; min-width: min(100%, 520px); background: color-mix(in srgb, var(--bad) 14%, var(--panel)); }
 .rmsg { position: absolute; inset: var(--rt) 0 var(--rb); display: grid; place-items: center; align-content: center; gap: 14px; padding: 16px; text-align: center; color: var(--text-2); z-index: 1; pointer-events: none; }
 .rmsg.bad { color: var(--bad); }
@@ -632,7 +633,66 @@ const Rules = (() => {
         if (alt) return {src: otherSrc, c: alt, switched: true};
         return own ? {src, c: own} : null;
     }
-    return {label, mark, num, isRead, pickUp, position, following};
+
+    // ---- places on two devices ----
+    // Takes what the server has into this device's entries (docs/progress.md). `mine` {al id: entry}, times by this
+    // device's clock; `theirs`, `cleared` by the server's, `shift` = this device's clock minus the server's.
+    // An entry has `dirty` while the server has not answered for its last change, `synced` = the server's `updated` it
+    // was last in step with, `fin` = chapters finished that the server has not noted yet, `born` = when it began here.
+    // Returns {all, changed, send: keys to send, elsewhere: {key: a place another device left meanwhile}}.
+    function mergePlaces(mine, {places: theirs = {}, cleared = 0}, shift = 0, dev = '') {
+        const all = {}, send = [], elsewhere = {};
+        let changed = false;
+        for (const [k, old] of Object.entries(mine)) {
+            const s = theirs[k], e = {...old};
+            const cut = Math.max(cleared, s?.cut || 0, s?.dropped ? s.updated : 0);
+            if (cut) {
+                if ((e.updated || 0) <= cut + shift) { changed = true; continue; }
+                if (e.born != null && e.born <= cut + shift) {   // marks from before a removal stay removed
+                    e.read = (e.fin || []).filter(f => f.at > cut + shift).map(f => f.mark);
+                    e.born = cut + shift + 1; changed = true;
+                }
+            }
+            all[k] = e;
+            if (!s || s.dropped) { if (e.cid) { e.dirty = true; send.push(k); } continue; }
+            const here = e.read || [], there = new Set(s.read || []), read = [...new Set([...there, ...here])].slice(-3000);
+            const unsent = here.some(m => !there.has(m)) || Boolean(e.fin?.length);
+            if (read.length !== here.length) changed = true;
+            if (s.dev && s.dev !== dev && s.updated > (e.synced || 0) && (s.cid !== e.cid || s.p !== e.p)) elsewhere[k] = s;
+            const older = e.synced == null && !e.dirty ? (e.updated || 0) <= s.updated + shift : !e.dirty || s.updated + shift > e.updated;
+            if (older) {
+                if (s.cid !== e.cid || s.p !== e.p || s.done !== e.done) changed = true;
+                const {dirty, fin, born, ...rest} = e;
+                all[k] = {...rest, ...s, read, updated: s.updated + shift, synced: s.updated, ...(fin?.length ? {fin} : {}), ...(born != null ? {born} : {}), ...(unsent ? {dirty: true} : {})};
+                if (unsent) send.push(k);
+            } else { e.read = read; e.dirty = true; if (e.cid) send.push(k); }
+        }
+        for (const [k, s] of Object.entries(theirs)) if (!all[k] && !s.dropped && !mine[k]) {
+            all[k] = {...s, updated: s.updated + shift, synced: s.updated, born: s.updated + shift}; changed = true;
+        }
+        return {all, changed, send, elsewhere};
+    }
+    // Titles picked by hand: each field's last choice wins. `mine`, `theirs` {al id: {md, wc, src, at: {field: ms}}}.
+    // One without a time was made before they were kept on the server: sent if the server has none.
+    function mergePicks(mine, theirs, shift = 0) {
+        const all = {...mine}, send = [];
+        for (const k of new Set([...Object.keys(mine), ...Object.keys(theirs)])) {
+            const a = mine[k] || {}, b = theirs[k] || {}, out = {...a, at: {...a.at}};
+            for (const f of ['md', 'wc', 'src']) {
+                const here = a.at?.[f] || 0, there = b.at?.[f] ? b.at[f] + shift : 0;
+                if (there && there >= here) { out[f] = b[f]; out.at[f] = there; }
+                else if (a[f] !== undefined && there < Math.max(here, 1)) send.push([k, f, a[f], here || 1]);
+            }
+            all[k] = out;
+        }
+        return {all, send, changed: JSON.stringify(all) !== JSON.stringify(mine)};
+    }
+    // What becomes of a report by its answer's status, `ours` when this site itself answered (not nothing, a sign-in
+    // page or an error page on the way): 'done', 'later' (they all wait), 'keep' (only this one waits: AniList is
+    // down) or 'refused' (never sent again).
+    const verdict = (status, ours) => !ours || status === 401 ? 'later' : status >= 200 && status < 300 ? 'done'
+        : status >= 500 || [408, 409, 425, 429].includes(status) ? 'keep' : 'refused';
+    return {label, mark, num, isRead, pickUp, position, following, mergePlaces, mergePicks, verdict};
 })();
 </script>
 <script>
@@ -649,17 +709,18 @@ const write = (k, v) => { if (k === LIB) libCache = v; try { localStorage.setIte
 const library = () => (libCache ??= read(LIB, {}));
 addEventListener('storage', e => { if (e.key === LIB || e.key === null) libCache = null; });
 // One entry per title read here: where you are (source, chapter, page) and which chapters you finished.
-function remember(id, change) {
-    const all = {...library()}, key = String(id), old = all[key] || {};
-    all[key] = {read: [], ...old, id: Number(id), ...change, updated: Date.now()};
-    if (all[key].read.length > 3000) all[key].read = all[key].read.slice(-3000);
-    write(LIB, Object.fromEntries(Object.entries(all).sort((a, b) => b[1].updated - a[1].updated).slice(0, 150)));
-    pushPlace(key);
+const newest150 = all => Object.fromEntries(Object.entries(all).sort((a, b) => b[1].updated - a[1].updated).slice(0, 150));
+function remember(id, change, finish = null) {
+    const all = {...library()}, key = String(id), old = all[key] || {born: Date.now()};
+    const e = all[key] = {read: [], ...old, id: Number(id), ...change, updated: Date.now()};
+    if (e.read.length > 3000) e.read = e.read.slice(-3000);
+    if (!knownGuest()) { e.dirty = true; if (finish) e.fin = [...(old.fin || []), {...finish, at: e.updated}].slice(-500); }
+    write(LIB, newest150(all));
+    pushPlace();
 }
 function forget(key) {
     const all = {...library()}; delete all[key]; write(LIB, all);
-    clearTimeout(pushTimers[key]); delete pushTimers[key];
-    if (owner()) api('/api/place', {id: Number(key), drop: true}).catch(() => {});
+    queue('drop:' + key, '/api/place', {id: Number(key), drop: true, at: Date.now()});
 }
 // The page you were on in each chapter.
 function savePos(cid, p, total) {
@@ -674,12 +735,22 @@ const setPref = change => write(PREFS, {...read(PREFS, {}), ...change});
 
 const UNREACHABLE = new Set([502, 503, 504, 520, 521, 522, 523, 524, 530]);
 const pause = ms => new Promise(r => setTimeout(r, ms));
+// One request; status 0 when nothing came back (no connection, or none within `ms`), `ours` when this site answered.
+async function ask(path, opts, ms) {
+    const stop = new AbortController(), timer = setTimeout(() => stop.abort(), ms);
+    try {
+        const r = await fetch(path, {...opts, signal: stop.signal});
+        const ours = (r.headers.get('content-type') || '').includes('json') && !r.redirected;
+        return {status: r.status, ours, data: ours ? await r.json().catch(() => ({})) : {}};
+    } catch { return {status: 0, ours: false, data: {}}; } finally { clearTimeout(timer); }
+}
 async function api(path, body) {
     const opts = body === undefined ? {headers: {Accept: 'application/json'}}
         : {method: 'POST', headers: {Accept: 'application/json', 'Content-Type': 'application/json'}, body: JSON.stringify(body)};
     let r;
     for (const wait of body === undefined ? [1000, 2000, 4000, 0] : [0]) {
-        try { r = await fetch(path, opts); } catch (e) { r = null; if (!wait) throw new Error('The site is not reachable right now. Try again in a moment.'); }
+        const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 45_000);
+        try { r = await fetch(path, {...opts, signal: stop.signal}); } catch (e) { r = null; if (!wait) throw new Error('The site is not reachable right now. Try again in a moment.'); } finally { clearTimeout(timer); }
         if (r && !(UNREACHABLE.has(r.status) && r.headers.get('content-type')?.indexOf('json') === -1)) break;
         if (wait) await pause(wait);
     }
@@ -701,43 +772,136 @@ function toast(text, action = null) {
 // ---------- who is reading; places kept on the server ----------
 // The owner's places (the library entries above) are kept on the server too, so a phone and a TV continue from the
 // same page. A guest link (and this PC without its token) keeps them on this device only.
-let ME = null;
-const meLoad = api('/api/me').then(d => { ME = d; }).catch(() => { ME = {guest: true}; });
+let ME = null, meLoad;
+// The answer is kept by the service worker, so this works offline too; without any answer it is asked again later.
+const whoAmI = () => meLoad = api('/api/me').then(d => { ME = d; }).catch(() => { ME = {guest: true, unknown: true}; });
+whoAmI();
 const owner = () => Boolean(ME && !ME.guest);
-const pushTimers = {};
-function sendPlace(key, keepalive = false) {
-    const e = library()[key];
-    if (!e?.cid || !owner()) return;
-    if (keepalive) fetch('/api/place', {method: 'POST', keepalive: true, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(e)}).catch(() => {});
-    else api('/api/place', e).catch(() => {});
+const knownGuest = () => Boolean(ME?.guest && !ME.unknown);
+const DEV = read('manga.device', '') || (() => { const d = Math.random().toString(36).slice(2, 10); write('manga.device', d); return d; })();
+
+// ---------- reports to the server ----------
+// Everything that has to reach the server is kept here until it answered: places marked `dirty` in the library, and
+// the outbox ({key: {url, body}}: chapters for AniList, removals, picks). Sent at once, again after 5 s and then more
+// slowly while it fails, when the connection returns, when the page is shown and at the next visit; what is still
+// left when the page closes is handed to the service worker (web/sw.js). The server goes by the time things happened,
+// so sending twice, late or out of order is harmless (docs/progress.md).
+const OUTBOX = 'manga.outbox', outbox = () => read(OUTBOX, {});
+const OUT_ORDER = ['clear', 'drop', 'pick', 'place', 'read'];
+function queue(key, url, body) {
+    if (knownGuest()) return Promise.resolve();
+    delete heard[key];
+    write(OUTBOX, {...outbox(), [key]: {url, body}});
+    return flush();
 }
-function pushPlace(key) {
+function unqueue(key, body = null) {
+    const all = outbox();
+    if (!all[key] || (body && JSON.stringify(all[key].body) !== JSON.stringify(body))) return;   // changed meanwhile: that one still has to go
+    delete all[key]; write(OUTBOX, all);
+}
+const placeBody = e => { const {dirty, fin, ...rest} = e; return {...rest, dev: DEV, finished: fin || []}; };
+function pending() {
+    const out = Object.entries(outbox()).map(([key, q]) => ({key, ...q}));
+    for (const [k, e] of Object.entries(library())) if (e.dirty && e.cid) out.push({key: 'place:' + k, url: '/api/place', body: placeBody(e)});
+    return out.sort((a, b) => OUT_ORDER.indexOf(a.key.split(':')[0]) - OUT_ORDER.indexOf(b.key.split(':')[0]));
+}
+const heard = {};   // the last answer to each report, by its key
+let sending = null, sendTimer = 0, sendWait = 5000, pushTimer = 0;
+function pushPlace() { clearTimeout(pushTimer); pushTimer = setTimeout(flush, 1500); }
+// Sends what is left. Resolves once all that waited when it was called has been tried.
+function flush() {
+    if (sending) return sending.then(() => pending().length ? flush() : null);
+    clearTimeout(sendTimer); clearTimeout(pushTimer);
+    const once = navigator.locks ? () => navigator.locks.request('manga-outbox', sendAll) : sendAll;   // one tab at a time
+    return sending = once().catch(() => {}).finally(() => {
+        sending = null;
+        if (!pending().length) { sendWait = 5000; mirror(); return; }
+        sendTimer = setTimeout(flush, sendWait); sendWait = Math.min(sendWait * 2, 300_000);
+        mirror();
+    });
+}
+async function sendAll() {
+    if (!pending().length) return;
+    await meLoad;
+    if (ME?.unknown) await whoAmI();
     if (!owner()) return;
-    clearTimeout(pushTimers[key]);
-    pushTimers[key] = setTimeout(() => { delete pushTimers[key]; sendPlace(key); }, 1500);
+    for (const q of pending()) {
+        const a = await ask(q.url, {method: 'POST', headers: {Accept: 'application/json', 'Content-Type': 'application/json'},
+            body: JSON.stringify({...q.body, clock: Date.now()})}, 40_000);
+        const v = Rules.verdict(a.status, a.ours);
+        if (v === 'later') break;
+        if (v === 'keep') { heard[q.key] = {waiting: true, error: a.data.error}; continue; }
+        heard[q.key] = v === 'done' ? a.data : {refused: true, error: a.data.error};
+        if (q.key.startsWith('place:')) placeSent(q.key.slice(6), q.body, a.data, v);
+        else unqueue(q.key, q.body);
+        if (q.key.startsWith('read:') && v === 'done') heardByAniList(q.body, a.data);
+        if (q.key.startsWith('pick:') && v === 'refused') pickRefused(q.body, a.data);
+    }
 }
-function flushPlaces() { for (const key of Object.keys(pushTimers)) { clearTimeout(pushTimers[key]); delete pushTimers[key]; sendPlace(key, true); } }
-let syncing = null, syncedAt = 0;
+function placeSent(k, sent, answer, v) {
+    const all = {...library()}, e = all[k] && {...all[k]};
+    if (!e) return;
+    const p = answer.place || {};
+    if (p.dropped && e.updated === sent.updated) delete all[k];   // removed on another device after this
+    else {
+        const noted = new Set(sent.finished.map(f => f.mark + f.at));
+        e.fin = (e.fin || []).filter(f => !noted.has(f.mark + f.at));
+        if (!e.fin.length) delete e.fin;
+        if (p.read) e.read = [...new Set([...p.read, ...(e.read || [])])].slice(-3000);
+        if (p.updated) e.synced = p.updated;
+        if (e.updated === sent.updated) delete e.dirty;   // a refused one would be refused again
+        all[k] = e;
+        // Its place gave way to a newer one: that is where the title goes on.
+        if (!e.dirty && p.cid && !p.dropped) all[k] = Rules.mergePlaces({[k]: e}, {places: {[k]: p}, cleared: 0}, clockShift, DEV).all[k];
+    }
+    write(LIB, all);
+    if (v === 'done' && answer.other) readElsewhere(k, answer.other);
+}
+// A copy of what is left for the service worker, which sends it when the connection is back even with the page closed
+// (browsers with Background Sync). Emptied once everything has gone.
+let mirrored = false;
+async function mirror() {
+    const left = owner() ? pending() : [];
+    if (!left.length && !mirrored) return;
+    try {
+        const c = await caches.open('manga-outbox-v1');
+        if (!left.length) { mirrored = false; await c.delete('/outbox'); return; }
+        mirrored = true;
+        await c.put('/outbox', new Response(JSON.stringify(left.map(({url, body}) => ({url, body})))));
+        await (await swReady)?.sync?.register('manga-outbox');
+    } catch {}
+}
+let chanceAt = 0;
+function lastChance() {   // the page is going away: try once more without waiting for an answer
+    if (!owner() || Date.now() - chanceAt < 2000) return;   // hidden, then closed: once is enough
+    chanceAt = Date.now();
+    const left = pending();
+    for (const q of left.slice(0, 8)) fetch(q.url, {method: 'POST', keepalive: true, headers: {'Content-Type': 'application/json'}, body: JSON.stringify({...q.body, clock: Date.now()})}).catch(() => {});
+    if (left.length) mirror();
+}
+let syncing = null, syncedAt = 0, clockShift = 0;   // this device's clock minus the server's
+// The server's places and picks taken in, then what this device has to add sent. True when something here changed.
 function syncPlaces() {
     if (syncing) return syncing;
-    return syncing = meLoad.then(() => owner() ? api('/api/places') : null).then(d => {
+    return syncing = meLoad.then(() => ME?.unknown ? whoAmI() : null).then(() => owner() ? api('/api/places') : null).then(d => {
         if (!d) return false;
         syncedAt = Date.now();
-        const all = {...library()}, server = d.places || {}, cleared = d.cleared || 0;
-        let changed = false;
-        for (const [k, mine] of Object.entries(all)) if ((mine.updated || 0) <= cleared) { delete all[k]; changed = true; }
-        for (const [k, s] of Object.entries(server)) {
-            const mine = all[k];
-            if (s.dropped) { if (mine && (mine.updated || 0) <= s.updated) { delete all[k]; changed = true; } continue; }
-            if (!mine || (s.updated || 0) > (mine.updated || 0)) {
-                all[k] = {...s, read: [...new Set([...(mine?.read || []), ...(s.read || [])])].slice(-3000)};
-                changed = true;
-            }
-        }
-        if (changed) write(LIB, Object.fromEntries(Object.entries(all).sort((a, b) => b[1].updated - a[1].updated).slice(0, 150)));
-        for (const [k, mine] of Object.entries(all)) if (mine.cid && (!server[k] || (mine.updated || 0) > (server[k].updated || 0))) pushPlace(k);
-        return changed;
+        const shift = clockShift = d.now ? syncedAt - d.now : 0, out = outbox();
+        // Removals still waiting to be sent count already.
+        const cleared = Math.max(d.cleared || 0, out.clear ? out.clear.body.at - shift : 0), places = {...d.places};
+        for (const k of Object.keys(places)) if (out['drop:' + k]?.body.at - shift >= places[k].updated || places[k].updated <= cleared) delete places[k];
+        const m = Rules.mergePlaces(library(), {places, cleared}, shift, DEV);
+        write(LIB, newest150(m.all));
+        const p = takePicks(d.picks || {}, shift);
+        for (const [k, s] of Object.entries(m.elsewhere)) readElsewhere(k, s);
+        flush();
+        return m.changed || p;
     }).catch(() => false).finally(() => { syncing = null; });
+}
+// Another device read on in the title open in the reader: offered, never jumped to.
+function readElsewhere(k, s) {
+    if (!R.on || String(R.al) !== k || (s.cid === R.cid && s.p === R.page + 1)) return;
+    toast(`On another device you are at Ch. ${s.ch}, page ${s.p}`, {label: 'Go there', run: () => nav(`/manga/${k}/${s.src}/${s.cid}?p=${s.p}`, true)});
 }
 function redrawPlaces() {
     if (currentView === 'home') drawHome();
@@ -745,10 +909,13 @@ function redrawPlaces() {
     else if (currentView === 'manga' && M?.data) drawChapters();
 }
 addEventListener('visibilitychange', () => {
-    if (document.hidden) flushPlaces();
-    else if (Date.now() - syncedAt > 60_000) syncPlaces().then(c => { if (c) redrawPlaces(); });
+    if (document.hidden) { lastChance(); return; }
+    sendWait = 5000;
+    if (Date.now() - syncedAt > 60_000) syncPlaces().then(c => { if (c) redrawPlaces(); });
+    else if (pending().length) flush();
 });
-addEventListener('pagehide', flushPlaces);
+addEventListener('pagehide', lastChance);
+addEventListener('online', () => { sendWait = 5000; syncPlaces().then(c => { if (c) redrawPlaces(); }); });
 
 // ---------- offline chapters (web/sw.js does the fetching and serving) ----------
 const OFFLINE = 'manga.offline';
@@ -800,10 +967,10 @@ async function dropOffline(items) {
 async function setProgress(id, ch, status = null, undoable = true) {
     try {
         const d = await api('/api/progress', status ? {id, ch, status} : {id, ch});
+        unqueue('read:' + id);   // set by hand after it: what was still waiting no longer counts
         if (!d.changed) { toast(`AniList is already at chapter ${d.progress}`); return; }
         if (d.dry) { const e = aniEntry(id); if (e) e.progress = d.progress; }
         else await Promise.all([loadReading(true), loadLists(true)]);
-        sentToAniList.clear();
         toast(`AniList${d.dry ? ' (dry run)' : ''}: progress ${d.progress}${d.status === 'COMPLETED' ? ' · completed' : ''}`,
             undoable ? {label: 'Undo', run: () => setProgress(id, d.was ?? 0, d.wasStatus || 'PLANNING', false)} : null);
         if (M?.id === id && currentView === 'manga') { drawHero(); drawChapters(); }
@@ -870,9 +1037,9 @@ const skeletons = n => Array.from({length: n}, () => '<div class="card"><div cla
 // ---------- data ----------
 let readingData = null, readingAt = 0, readingLoad = null;
 function loadReading(force = false) {
-    if (!force && readingData && Date.now() - readingAt < 3 * 60_000) return Promise.resolve(readingData);
+    if (!force && readingData && !readingData.failed && Date.now() - readingAt < 3 * 60_000) return Promise.resolve(readingData);
     if (!force && readingLoad) return readingLoad;
-    return readingLoad = api('/api/reading' + (force ? '?refresh=1' : '')).catch(() => readingData || {connected: false, entries: []})
+    return readingLoad = api('/api/reading' + (force ? '?refresh=1' : '')).catch(() => readingData || {connected: false, failed: true, entries: []})
         .then(d => { readingData = d; readingAt = Date.now(); readingLoad = null; return d; });
 }
 let listsData = null, listsAt = 0, listsLoad = null;
@@ -890,10 +1057,42 @@ function once(key, ms, make) {
     memo.set(key, {at: Date.now(), p});
     return p;
 }
+// Source titles picked by hand and the source preferred, per title: kept on the server like the places. The copy here
+// serves this page while offline.
+const PICK_SRC = 'manga.picks.src';   // the preferred sources of before 2026-12-25 (manga.src) are taken over once
+if (!read(PICK_SRC, false)) {
+    const p = read(PICKS, {});
+    for (const [id, src] of Object.entries(read(SRC, {}))) p[id] = {src, ...p[id]};
+    write(PICKS, p); write(PICK_SRC, true);
+}
+const picks = () => read(PICKS, {});
+function setPick(id, field, value) {
+    const p = picks(), at = Date.now();
+    p[id] = {...p[id], [field]: value, at: {...p[id]?.at, [field]: at}};
+    write(PICKS, p);
+    return queue(`pick:${id}:${field}`, '/api/pick', {id: Number(id), [field]: value, at});
+}
+// The server's choices into this device's, and the ones it lacks sent. True when the open title's changed.
+function takePicks(theirs, shift, only = null) {
+    const mine = picks(), old = JSON.stringify(M ? mine[M.id] || {} : 0);
+    const m = Rules.mergePicks(only ? {[only]: mine[only] || {}} : mine, theirs, shift);
+    if (!m.changed && !m.send.length) return false;
+    write(PICKS, {...mine, ...m.all});
+    const all = outbox();
+    for (const [id, field, value, at] of m.send) all[`pick:${id}:${field}`] ??= {url: '/api/pick', body: {id: Number(id), [field]: value, at}};
+    if (m.send.length && !knownGuest()) write(OUTBOX, all);
+    return Boolean(M) && old !== JSON.stringify(picks()[M.id] || {});
+}
+function pickRefused(body, answer) {
+    const p = picks();
+    for (const f of ['md', 'wc', 'src']) if (f in body && p[body.id]) { delete p[body.id][f]; if (p[body.id].at) delete p[body.id].at[f]; }
+    write(PICKS, p);
+    toast(answer.error || 'That title cannot be used here.');
+}
 const loadInfo = id => once('info' + id, 30 * 60_000, () => api('/api/info?id=' + id));
 const loadBrowse = (sort, country, page = 1) => once(`b${sort}${country}${page}`, 20 * 60_000, () => api(`/api/browse?sort=${sort}&country=${country}&page=${page}`));
 function chaptersUrl(id, refresh) {
-    const p = read(PICKS, {})[id] || {}, q = new URLSearchParams({id});
+    const p = picks()[id] || {}, q = new URLSearchParams({id});
     if (p.md) q.set('md', p.md); if (p.wc) q.set('wc', p.wc); if (refresh) q.set('refresh', '1');
     return '/api/chapters?' + q;
 }
@@ -911,21 +1110,23 @@ function aniEntry(id) {
     for (const items of Object.values(listsData?.lists || {})) { const e = items.find(x => x.id === id); if (e) return e; }
     return null;
 }
-const sentToAniList = new Set();
+// A finished chapter for AniList: queued, so one finished offline gets there later. Resolves to the server's answer,
+// or {waiting} while there is none.
 async function tellAniList(id, ch) {
-    if (!Number.isInteger(ch) || ch < 1 || sentToAniList.has(`${id}:${ch}`) || readingData?.connected === false) return null;
+    if (!Number.isInteger(ch) || ch < 1 || knownGuest() || (readingData?.connected === false && !readingData.failed)) return null;
     const had = aniEntry(id);
     if (had && had.progress >= ch) return {changed: false, progress: had.progress};
-    sentToAniList.add(`${id}:${ch}`);
-    try {
-        const d = await api('/api/read', {id, ch});
-        if (d.changed) {
-            toast(`AniList${d.dry ? ' (dry run)' : ''}: chapter ${ch} read${d.status === 'COMPLETED' ? ' · completed' : ''}`,
-                {label: 'Undo', run: () => setProgress(id, d.was ?? 0, d.wasStatus || 'PLANNING', false)});
-            if (!d.dry) { loadReading(true); listsAt = 0; } else if (had) had.progress = ch;
-        }
-        return d;
-    } catch (e) { sentToAniList.delete(`${id}:${ch}`); toast(e.message || 'AniList could not be updated.'); return null; }
+    const key = 'read:' + id;
+    await (outbox()[key]?.body.ch >= ch ? flush() : queue(key, '/api/read', {id, ch, at: Date.now()}));
+    return outbox()[key] ? {waiting: true} : heard[key]?.refused ? null : heard[key] || null;
+}
+function heardByAniList({id, ch}, d) {
+    if (!d.changed) return;
+    const had = aniEntry(id);
+    toast(`AniList${d.dry ? ' (dry run)' : ''}: chapter ${ch} read${d.status === 'COMPLETED' ? ' · completed' : ''}`,
+        {label: 'Undo', run: () => setProgress(id, d.was ?? 0, d.wasStatus || 'PLANNING', false)});
+    if (had) had.progress = Math.max(had.progress, d.progress ?? ch);
+    if (!d.dry) { loadReading(true); listsAt = 0; }
 }
 
 // ---------- Continue reading: this device's places and the AniList Reading list, as one list ----------
@@ -1202,9 +1403,8 @@ new IntersectionObserver(es => { if (es[0].isIntersecting && currentView === 'li
 $('#libTabs').addEventListener('click', e => { const b = e.target.closest('[data-s]'); if (b) nav('/library' + (b.dataset.s === 'reading' ? '' : '?s=' + b.dataset.s), true); });
 $('#clearHistory').addEventListener('click', () => {
     if (!confirm(owner() ? 'Clear your reading places on every device? Your AniList lists and reading history are not touched.' : 'Clear what you read on this device? Your AniList lists are not touched.')) return;
-    for (const k of Object.keys(pushTimers)) { clearTimeout(pushTimers[k]); delete pushTimers[k]; }
     write(LIB, {}); write(POS, {});
-    if (owner()) api('/api/places/clear', {}).catch(e => toast(e.message));
+    queue('clear', '/api/places/clear', {at: Date.now()});
     showLibrary();
 });
 $('#clearOffline').addEventListener('click', async () => {
@@ -1363,7 +1563,7 @@ function drawChapters() {
     note.textContent = src.error || (all.length ? '' : src.match ? `${SRC_NAME[M.src]} has no English chapters of this title to read here.` : cands.length ? '' : `${SRC_NAME[M.src]} does not have this title.`);
     const other = M.src === 'md' ? 'wc' : 'md', otherN = chaptersOf(other).length;
     if (!all.length && otherN) note.textContent += ` ${SRC_NAME[other]} has ${otherN}.`;
-    $('#credit').innerHTML = src.match ? `Chapters from <a href="${M.src === 'md' ? `https://mangadex.org/title/${esc(src.match.id)}` : `https://weebcentral.com/series/${esc(src.match.id)}`}" target="_blank" rel="noreferrer noopener">${SRC_NAME[M.src]}</a>${M.src === 'md' ? ' and its scanlation groups' : ''}.` : '';
+    $('#credit').innerHTML = src.match ? `Chapters from <a href="${M.src === 'md' ? `https://mangadex.org/title/${esc(src.match.id)}` : `https://weebcentral.com/series/${esc(src.match.id)}`}" target="_blank" rel="noreferrer noopener">${SRC_NAME[M.src]}</a>${M.src === 'md' ? ' and its scanlation groups' : ''}.${src.match.picked && M.data?.canPick !== false ? ' Chosen by hand. <button class="linkbtn" id="unpick" type="button">Match it automatically</button>' : ''}` : '';
     drawActions();
 }
 $('#ranges').addEventListener('click', e => { const b = e.target.closest('[data-page]'); if (b) { M.page = Number(b.dataset.page); drawChapters(); } });
@@ -1387,22 +1587,28 @@ $('#srcPick').addEventListener('click', e => {
     const b = e.target.closest('[data-src]');
     if (!b || !M || b.dataset.src === M.src) return;
     M.src = b.dataset.src; M.page = null;
-    const s = read(SRC, {}); s[M.id] = M.src; write(SRC, s);
+    setPick(M.id, 'src', M.src);
     drawSources(); drawChapters();
 });
 $('#pickList').addEventListener('click', async e => {
     const b = e.target.closest('[data-pick]');
     if (!b || !M) return;
-    const p = read(PICKS, {}); p[M.id] = {...(p[M.id] || {}), [M.src]: b.dataset.pick}; write(PICKS, p);
-    $('#chNote').textContent = 'Loading chapters…'; $('#chNote').className = 'note';
-    await loadMangaChapters(M, true);
+    await choose(b.dataset.pick);
 });
+async function choose(pick) {
+    const show = M;
+    $('#chNote').textContent = 'Loading chapters…'; $('#chNote').className = 'note';
+    await setPick(show.id, show.src, pick);
+    if (M === show) await loadMangaChapters(show, true);
+}
+$('#credit').addEventListener('click', e => { if (e.target.id === 'unpick' && M) choose(null); });
 async function loadMangaChapters(show, refresh = false) {
     try {
         const d = await loadChapters(show.id, refresh);
         if (M !== show) return;
         show.data = d;
-        const chosen = read(SRC, {})[show.id];
+        if (d.picks) takePicks({[show.id]: d.picks}, clockShift, show.id);
+        const chosen = picks()[show.id]?.src;
         show.src = chosen && (d.sources[chosen]?.chapters?.length || !d.sources[d.prefer]?.chapters?.length) ? chosen : d.prefer;
         show.page = null;
         drawSources(); drawChapters();
@@ -1445,15 +1651,19 @@ async function openReader(al, src, cid, page) {
     document.documentElement.classList.add('reading');
     $('#v-read').hidden = false;
     if (R.on && R.cid === cid && R.src === src) { if (page) showPage(page - 1); return; }
-    Object.assign(R, {on: true, al, src, cid, pages: null, thumbs: null, page: 0, finished: false, fail: {}, via: {}, run: (R.run || 0) + 1, list: [], idx: -1, ch: null, info: null, ani: null, other: [], otherSrc: src === 'md' ? 'wc' : 'md', fromManga: R.fromManga ?? false});
+    Object.assign(R, {on: true, al, src, cid, pages: null, thumbs: null, page: 0, finished: false, fail: {}, via: {}, tried: {}, run: (R.run || 0) + 1, list: [], idx: -1, ch: null, info: null, ani: null, other: [], otherSrc: src === 'md' ? 'wc' : 'md', fromManga: R.fromManga ?? false});
     const run = R.run;
-    closeSheets();
+    closeSheets(); ahead.clear();
     rd.paged.hidden = rd.strip.hidden = true; blank(rd.paged); blank(rd.strip);
     $('#rBack').href = `/manga/${al}`;
     $('#rName').textContent = library()[al]?.title || ''; $('#rCh').textContent = ''; $('#rNow').textContent = '–'; $('#rTotal').textContent = '–';
     $('#v-read').classList.remove('bare');
     rMessage('Loading chapter…', {busy: true});
-    const [info, data] = await Promise.all([loadInfo(al).catch(() => null), loadChapters(al).catch(() => null), loadReading()]);
+    // The pages are asked for at once, not after the title and its chapter list; the AniList list is not waited for.
+    const pagesLoad = loadPages(src, cid, prefs().saver);
+    pagesLoad.then(p => { if (run === R.run) new Image().src = p.pages[Math.min(Math.max((page || 1) - 1, 0), p.pages.length - 1)] || ''; }).catch(() => {});
+    loadReading();
+    const [info, data] = await Promise.all([loadInfo(al).catch(() => null), loadChapters(al).catch(() => null)]);
     if (run !== R.run) return;
     R.info = info; R.list = data?.sources?.[src]?.chapters || []; R.idx = Rules.position(R.list, cid, library()[al]); R.ch = R.list[R.idx] || null;
     R.other = data?.sources?.[R.otherSrc]?.chapters || [];
@@ -1464,9 +1674,9 @@ async function openReader(al, src, cid, page) {
     $('#rChPrev').disabled = !prev; $('#rChNext').disabled = !next;
     $('#rChPrevN').textContent = prev ? chLabel(prev) : ''; $('#rChNextN').textContent = next ? chLabel(next) : '';
     try {
-        const p = await loadPages(src, cid, prefs().saver);
+        const p = await pagesLoad;
         if (run !== R.run) return;
-        R.pages = p.pages; R.thumbs = p.thumbs; R.expires = p.expires;
+        R.pages = p.pages; R.thumbs = p.thumbs;
     } catch (e) { if (run === R.run) rMessage(e.message, {bad: true, action: 'Try again'}); return; }
     if (!R.pages.length) { rMessage('This chapter has no pages.', {bad: true}); return; }
     rMessage('');
@@ -1479,7 +1689,7 @@ async function openReader(al, src, cid, page) {
 function closeReader() {
     if (!R.on) return;
     R.on = false; R.run = (R.run || 0) + 1; R.cid = null;
-    closeSheets();
+    closeSheets(); ahead.clear();
     blank(rd.paged); blank(rd.strip); rMessage('');
     $('#v-read').hidden = true;
     document.documentElement.classList.remove('reading');
@@ -1499,14 +1709,35 @@ async function pageFailed(el, i) {
     el.classList.remove('ld'); el.classList.add('bad'); el.alt = `Page ${i + 1} could not be loaded. Tap to retry.`;
 }
 function wireImg(el, i) {
-    el.addEventListener('load', () => el.classList.remove('ld', 'bad'));
+    el.addEventListener('load', () => { el.classList.remove('ld', 'bad'); if (el.isConnected) retryBad(); });
     el.addEventListener('error', () => { if (el.getAttribute('src')) pageFailed(el, i); });
 }
-const preloaded = new Set();
-function preload(i) {
-    if (!R.pages || i < 0 || i >= R.pages.length || preloaded.has(R.pages[i])) return;
-    preloaded.add(R.pages[i]);
-    const im = new Image(); im.decoding = 'async'; im.referrerPolicy = 'no-referrer'; im.src = srcFor(i);
+function retry(el, i) {
+    R.fail[i] = 0; R.via[i] = false;
+    el.classList.remove('bad'); el.classList.add('ld'); el.src = srcFor(i);
+}
+// Pages that failed are asked for again when the connection returns, or when another page came through.
+function retryBad(again = false) {
+    if (!R.on || !R.pages) return;
+    if (again) { R.tried = {}; $('#rRetry')?.click(); }
+    for (const el of document.querySelectorAll('#rPaged img.bad, #rStrip img.bad')) {
+        const i = Number(el.dataset.i ?? R.page);
+        if ((R.tried[i] = (R.tried[i] || 0) + 1) <= 2) retry(el, i);
+    }
+}
+addEventListener('online', () => retryBad(true));
+document.addEventListener('visibilitychange', () => { if (!document.hidden) retryBad(true); });
+// Paged: the pages around the one shown, loaded ahead and put on screen as they are.
+const ahead = new Map();
+function pageImg(i) {
+    let el = ahead.get(i);
+    if (el?.classList.contains('bad')) el = null;
+    if (!el) {
+        el = Object.assign(document.createElement('img'), {alt: `Page ${i + 1}`, decoding: 'async', referrerPolicy: 'no-referrer', className: 'ld'});
+        el.dataset.i = i; wireImg(el, i); el.src = srcFor(i);
+        ahead.set(i, el);
+    }
+    return el;
 }
 function layout() {
     const mode = readerMode(), p = prefs();
@@ -1527,7 +1758,7 @@ const nextHref = (nx, p) => `/manga/${R.al}/${nx.src}/${nx.c.id}${p ? '?p=' + p 
 function endCard() {
     const nx = nextOf(), next = nx?.c, ani = R.ani;
     const scoring = owner() && ani?.status === 'COMPLETED' && !ani.dry;
-    const line = ani?.changed ? `AniList${ani.dry ? ' (dry run)' : ''}: chapter ${ani.progress} read${ani.status === 'COMPLETED' ? ' · completed' : ''}` : ani && ani.progress != null ? `AniList is at chapter ${ani.progress}` : '';
+    const line = ani?.changed ? `AniList${ani.dry ? ' (dry run)' : ''}: chapter ${ani.progress} read${ani.status === 'COMPLETED' ? ' · completed' : ''}` : ani?.waiting ? 'AniList gets this chapter as soon as it can be reached.' : ani && ani.progress != null ? `AniList is at chapter ${ani.progress}` : '';
     return `<div class="rend" id="rEnd"><h3>${R.ch ? `Chapter ${esc(chLabel(R.ch))} done` : 'End of chapter'}</h3>
         <p>${esc(R.info?.title || '')}</p>${line ? `<div class="al-line">${esc(line)}</div>` : ''}
         ${scoring ? `<p>Your score</p><div class="score" role="group" aria-label="Your score">${Array.from({length: 10}, (_, k) => `<button type="button" data-score="${k + 1}" aria-pressed="${(listEntry(R.al)?.mine || 0) === k + 1}">${k + 1}</button>`).join('')}</div>` : ''}
@@ -1543,14 +1774,15 @@ function showPage(i, from) {
     R.page = i;
     if (i === total) {
         rd.paged.innerHTML = endCard();
+        tvEnd();
         finished();
     } else {
-        const el = Object.assign(document.createElement('img'), {alt: `Page ${i + 1}`, decoding: 'async', referrerPolicy: 'no-referrer', className: 'ld'});
-        wireImg(el, i); el.src = srcFor(i);
+        const el = pageImg(i);
+        if (el.complete) el.decoding = 'sync';   // it is here: no empty frame while it is decoded
         rd.paged.replaceChildren(el);
         rd.paged.scrollTop = 0;
-        for (let k = 1; k <= 3; k++) preload(i + k);
-        preload(i - 1);
+        for (const k of [i + 1, i + 2, i + 3, i - 1]) if (k >= 0 && k < total) pageImg(k);
+        for (const k of ahead.keys()) if (k < i - 2 || k > i + 4) ahead.delete(k);
         if (i === total - 1) finished();
     }
     pageChanged();
@@ -1567,12 +1799,12 @@ function pageChanged() {
     if (!R.finished) remember(R.al, {src: R.src, cid: R.cid, ch: R.ch ? chLabel(R.ch) : '?', n: R.ch ? chNum(R.ch) : null, p: shown, total, done: false});
     const u = new URL(location.href);
     u.searchParams.set('p', shown);
-    history.replaceState(history.state, '', u.pathname + u.search);
+    try { history.replaceState(history.state, '', u.pathname + u.search); } catch {}   // Safari allows 100 of these in 30 s: a fast scroll passes that
     if (R.page >= total - 2) prefetchNext();
 }
 function step(by) {
     if (!R.pages) return;
-    if (readerMode() === 'strip') { rd.strip.scrollBy({top: by * rd.strip.clientHeight * 0.85, behavior: 'smooth'}); return; }
+    if (readerMode() === 'strip') { glide(by * rd.strip.clientHeight * 0.85); return; }
     const n = R.page + by;
     if (n < 0) { const prev = R.list[R.idx - 1]; if (prev) nav(`/manga/${R.al}/${R.src}/${prev.id}?p=9999`, true); return; }
     if (n > R.pages.length) { const nx = nextOf(); if (nx) nav(nextHref(nx, 1), true); return; }
@@ -1583,7 +1815,8 @@ async function finished() {
     if (R.finished) return;
     R.finished = true;
     const run = R.run, label = R.ch ? chLabel(R.ch) : null, mark = R.ch ? Rules.mark(R.ch) : null, saved = library()[R.al] || {};
-    remember(R.al, {src: R.src, cid: R.cid, ch: label || '?', n: R.ch ? chNum(R.ch) : null, p: R.pages.length, total: R.pages.length, done: true, read: mark ? [...new Set([...(saved.read || []), mark])] : saved.read || []});
+    remember(R.al, {src: R.src, cid: R.cid, ch: label || '?', n: R.ch ? chNum(R.ch) : null, p: R.pages.length, total: R.pages.length, done: true, read: mark ? [...new Set([...(saved.read || []), mark])] : saved.read || []},
+        mark ? {mark, ch: label, n: chNum(R.ch), src: R.src} : null);
     prefetchNext();
     const n = R.ch ? chNum(R.ch) : null;
     if (n == null || n < 1) return;
@@ -1591,8 +1824,13 @@ async function finished() {
     if (run !== R.run || !res) return;
     R.ani = res;
     const end = document.getElementById('rEnd');
-    if (end) end.outerHTML = endCard();
+    if (!end) return;
+    const held = end.contains(document.activeElement);
+    end.outerHTML = endCard();
+    if (held) tvEnd();
 }
+// With a TV remote, OK on the end card goes on to the next chapter.
+function tvEnd() { if (window.TV?.on && !sheetOpen()) $('#rEnd .btn')?.focus({preventScroll: true}); }
 let prefetched = null;
 function prefetchNext() {
     const nx = nextOf();
@@ -1601,23 +1839,62 @@ function prefetchNext() {
     loadPages(nx.src, nx.c.id, prefs().saver).then(p => { const im = new Image(); im.referrerPolicy = 'no-referrer'; im.src = p.pages[0]; }).catch(() => {});
 }
 // Long strip: every page in one column; pages load as they come near.
-let stripObs = null, stripRaf = 0, lastY = 0;
+let stripObs = null, stripRaf = 0, lastY = 0, goingUp = false;
+// What is on screen stays where it is when a page above it gets its real height. Browsers do this only in part (Safari
+// not at all, and none when the page being entered from below is the one that grows), so it is done here for all.
+const pageHeight = new WeakMap();
+const stripSizes = new ResizeObserver(entries => {
+    const line = rd.strip.getBoundingClientRect().top + rd.strip.clientHeight * 0.4;
+    let above = 0, shift = 0;
+    for (const {target: el} of entries.sort((a, b) => a.target.dataset.i - b.target.dataset.i)) {
+        if (!el.isConnected) continue;
+        const r = el.getBoundingClientRect(), old = pageHeight.get(el);
+        pageHeight.set(el, r.height);
+        if (old === undefined || old === r.height) continue;
+        const top = r.top - above, by = r.height - old;
+        if (top + old <= line || (goingUp && top < line)) shift += by;
+        above += by;
+    }
+    if (!shift) return;
+    rd.strip.scrollTop += shift; lastY += shift;
+    if (performance.now() < glideEnd) { glideTo += shift; rd.strip.scrollTo({top: glideTo, behavior: 'smooth'}); }
+});
+// Moves the strip smoothly. A key held down adds to where it is going: each press used to start again from where the
+// page had got to, so a TV remote held down barely moved.
+let glideTo = 0, glideEnd = 0;
+function glide(by) {
+    const s = rd.strip, now = performance.now();
+    glideTo = Math.max(0, Math.min(s.scrollHeight - s.clientHeight, (now < glideEnd ? glideTo : s.scrollTop) + by));
+    glideEnd = now + 400;
+    s.scrollTo({top: glideTo, behavior: 'smooth'});
+}
+for (const ev of ['wheel', 'touchstart', 'pointerdown']) rd.strip.addEventListener(ev, () => { glideEnd = 0; }, {passive: true});
 function buildStrip() {
-    stripObs?.disconnect();
+    stripObs?.disconnect(); stripSizes.disconnect(); goingUp = false;
+    rd.strip.classList.remove('sized');
     const total = R.pages.length;
     rd.strip.innerHTML = R.pages.map((_, i) => `<img class="ld" alt="Page ${i + 1}" data-i="${i}" decoding="async" referrerpolicy="no-referrer">`).join('') + endCard();
     const imgs = rd.strip.querySelectorAll('img[data-i]');
     stripObs = new IntersectionObserver(es => {
         for (const e of es) if (e.isIntersecting && !e.target.getAttribute('src')) { const i = Number(e.target.dataset.i); e.target.src = srcFor(i); stripObs.unobserve(e.target); }
     }, {root: rd.strip, rootMargin: '250% 0px'});
-    imgs.forEach((el, i) => { wireImg(el, i); stripObs.observe(el); });
+    imgs.forEach((el, i) => {
+        wireImg(el, i); stripObs.observe(el); stripSizes.observe(el);
+        // The pages of a chapter are mostly the same shape: the first one to arrive says how much room the rest need.
+        el.addEventListener('load', () => {
+            if (!el.isConnected || rd.strip.classList.contains('sized') || !el.naturalHeight) return;
+            rd.strip.style.setProperty('--page', `${el.naturalWidth} / ${el.naturalHeight}`);
+            rd.strip.classList.add('sized');
+        });
+    });
     requestAnimationFrame(() => scrollToPage(R.page, true));
     pageChanged();
 }
-function scrollToPage(i, instant) {
+function scrollToPage(i, instant = Math.abs(i - R.page) > 2) {   // far away: straight there, not past every page between
     const el = rd.strip.querySelector(`img[data-i="${i}"]`);
     if (!el) return;
     for (let k = Math.max(0, i - 1); k <= Math.min(R.pages.length - 1, i + 2); k++) { const x = rd.strip.querySelector(`img[data-i="${k}"]`); if (!x.getAttribute('src')) x.src = srcFor(k); }
+    glideEnd = 0;
     rd.strip.scrollTo({top: el.offsetTop - parseFloat(getComputedStyle(rd.strip).paddingTop), behavior: instant ? 'auto' : 'smooth'});
 }
 rd.strip.addEventListener('scroll', () => {
@@ -1627,13 +1904,17 @@ rd.strip.addEventListener('scroll', () => {
         if (!R.pages) return;
         const y = rd.strip.scrollTop, line = rd.strip.clientHeight * 0.4;
         // the bars slide away while scrolling down, and come back when scrolling up
-        if (Math.abs(y - lastY) > 24) { $('#v-read').classList.toggle('bare', y > lastY && y > 80 && !sheetOpen()); lastY = y; }
+        if (Math.abs(y - lastY) > 24) { $('#v-read').classList.toggle('bare', y > lastY && y > 80 && !sheetOpen()); goingUp = y < lastY; lastY = y; }
         const imgs = rd.strip.querySelectorAll('img[data-i]');
         let lo = 0, hi = imgs.length - 1, at = 0;
         while (lo <= hi) { const mid = (lo + hi) >> 1; if (imgs[mid].getBoundingClientRect().top <= line) { at = mid; lo = mid + 1; } else hi = mid - 1; }
         const end = document.getElementById('rEnd');
         const atEnd = end && end.getBoundingClientRect().top < rd.strip.clientHeight;
         if (atEnd) finished();
+        if (window.TV?.on && end) {
+            const held = end.contains(document.activeElement), seen = end.getBoundingClientRect().top < rd.strip.clientHeight * 0.6;
+            if (seen && !held) tvEnd(); else if (!seen && held) document.activeElement.blur();
+        }
         if (at !== R.page) { R.page = at; pageChanged(); }
     });
 }, {passive: true});
@@ -1652,7 +1933,7 @@ rd.paged.addEventListener('pointerup', e => {
 rd.paged.addEventListener('click', e => {
     if (swallowClick || e.target.closest('.rend')) return;
     const bad = e.target.closest('img.bad');
-    if (bad) { const i = R.page; R.fail[i] = 0; R.via[i] = false; bad.classList.remove('bad'); bad.classList.add('ld'); bad.src = srcFor(i) + (srcFor(i).includes('?') ? '&' : '?') + 'r=' + Date.now(); return; }
+    if (bad) { retry(bad, R.page); return; }
     if (sheetOpen()) { closeSheets(); return; }
     const r = rd.paged.getBoundingClientRect(), x = (e.clientX - r.left) / r.width, rtl = prefs().rtl;
     if (x < 0.3) step(rtl ? 1 : -1);
@@ -1662,7 +1943,7 @@ rd.paged.addEventListener('click', e => {
 rd.strip.addEventListener('click', e => {
     if (e.target.closest('.rend')) return;
     const bad = e.target.closest('img.bad');
-    if (bad) { const i = Number(bad.dataset.i); R.fail[i] = 0; R.via[i] = false; bad.classList.replace('bad', 'ld'); bad.src = srcFor(i); return; }
+    if (bad) { retry(bad, Number(bad.dataset.i)); return; }
     if (sheetOpen()) { closeSheets(); return; }
     $('#v-read').classList.toggle('bare');
 });
@@ -1728,7 +2009,7 @@ document.addEventListener('keydown', e => {
     if (e.key === 'PageUp') return turn(-1);
     if (strip && !inChrome && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
         if (e.key === 'ArrowUp' && rd.strip.scrollTop < 4) return;   // let a TV remote reach the bar
-        e.preventDefault(); rd.strip.scrollBy({top: (e.key === 'ArrowDown' ? 1 : -1) * 160, behavior: 'smooth'}); return;
+        e.preventDefault(); glide(e.key === 'ArrowDown' ? 160 : -160); return;
     }
     if (e.key === 'Home') { e.preventDefault(); showPage(0); }
     else if (e.key === 'End') { e.preventDefault(); showPage(R.pages ? R.pages.length - 1 : 0); }

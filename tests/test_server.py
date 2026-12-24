@@ -57,7 +57,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.saved = server.anilist_as_user, server.DRY_RUN
         server.DRY_RUN = False
-        for kv in (server.PLACES, server.HISTORY, server.ALERTS, server.sources):
+        for kv in (server.PLACES, server.HISTORY, server.ALERTS, server.sources, server.PICKS, server.PROGRESS_SETS):
             kv.data.clear()
 
     def tearDown(self):
@@ -284,6 +284,7 @@ class Places(Base):
         server.drop_place(7)
         self.assertEqual(server.save_place(place(updated=1_000))["dropped"], True)
         self.assertTrue(server.all_places()["7"]["dropped"])
+        time.sleep(0.005)
         later = server._now_ms() + 10_000
         self.assertNotIn("dropped", server.save_place(place(updated=later)))
 
@@ -293,6 +294,158 @@ class Places(Base):
         self.assertEqual(server.all_places(), {})
         self.assertEqual(server.save_place(place(updated=1_000)), {})
         self.assertGreater(server.cleared_at(), 1_000)
+
+
+class LatePlaces(Base):
+    """What a device sends late (it was offline): its times count, never the order things arrive in."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = server._now_ms()
+
+    def ago(self, minutes):
+        return self.now - minutes * 60_000
+
+    def test_a_clock_that_runs_ahead_does_not_win_for_ever(self):
+        got = server.save_place(place(updated=self.now + 86_400_000, p=2))
+        self.assertLessEqual(got["updated"], server._now_ms())
+        self.assertEqual(server.save_place(place(updated=server._now_ms() + 5, p=9))["p"], 9)
+
+    def test_every_chapter_finished_offline_gets_its_own_line_and_time(self):
+        done = [{"ch": str(n), "n": n, "src": "md", "at": self.ago(60 - n)} for n in (3, 4, 5)]
+        server.save_place(place(updated=self.ago(50), done=True, ch="5", n=5, finished=done))
+        server.save_place(place(updated=self.ago(50), done=True, ch="5", n=5, finished=done))   # the answer was lost: sent again
+        items = server.HISTORY.get("log")["items"]
+        self.assertEqual([i["ch"] for i in items], ["3", "4", "5"])
+        self.assertEqual(items[0]["at"], self.ago(57) // 1000)
+
+    def test_late_lines_go_where_they_belong(self):
+        server.note_history({"id": 1, "ch": "9"}, now=self.now / 1000)
+        server.save_place(place(updated=self.ago(50), finished=[{"ch": "3", "n": 3, "src": "md", "at": self.ago(55)}]))
+        self.assertEqual([i["ch"] for i in server.HISTORY.get("log")["items"]], ["3", "9"])
+
+    def test_an_older_place_still_brings_its_chapters_and_lines(self):
+        server.save_place(place(updated=self.ago(5), ch="9", n=9, read=["9"], finished=[]))
+        got = server.save_place(place(updated=self.ago(90), ch="3", read=["3"], finished=[{"ch": "3", "n": 3, "src": "md", "at": self.ago(90)}]))
+        self.assertEqual((got["ch"], sorted(got["read"])), ("9", ["3", "9"]))
+        self.assertEqual([i["ch"] for i in server.HISTORY.get("log")["items"]], ["3"])
+
+    def test_a_late_removal_spares_what_was_read_after_it(self):
+        server.save_place(place(updated=self.ago(5)))
+        server.drop_place(7, self.ago(30))   # removed on a phone offline, half an hour ago
+        self.assertNotIn("dropped", server.all_places()["7"])
+        server.drop_place(7, self.ago(1))
+        self.assertTrue(server.all_places()["7"]["dropped"])
+
+    def test_a_late_clear_spares_what_was_read_after_it(self):
+        server.save_place(place(updated=self.ago(5)))
+        server.save_place(place(id=8, updated=self.ago(60)))
+        server.clear_places(self.ago(30))
+        self.assertEqual(list(server.all_places()), ["7"])
+        server.clear_places(self.ago(90))   # an even older one, later still: changes nothing
+        self.assertEqual(server.cleared_at(), self.ago(30))
+
+    def test_marks_from_before_a_removal_do_not_come_back(self):
+        # The phone read on after the PC removed the title, without knowing: its new chapter counts, its old marks do not.
+        server.save_place(place(updated=self.ago(60), read=["1", "2"]))
+        server.drop_place(7, self.ago(30))
+        fin = [{"mark": "3", "ch": "3", "n": 3, "src": "md", "at": self.ago(10)}]
+        got = server.save_place(place(updated=self.ago(10), born=self.ago(90), read=["1", "2", "3"], finished=fin))
+        self.assertEqual(got["read"], ["3"])
+        again = server.save_place(place(updated=self.ago(9), born=self.ago(90), read=["1", "2", "3"], finished=[]))
+        self.assertEqual(again["read"], ["3"])
+        # A device that began after it is believed as it is.
+        self.assertEqual(server.save_place(place(updated=self.ago(8), born=self.ago(20), read=["4"], finished=[]))["read"], ["3", "4"])
+
+    def test_a_wrong_clock_changes_nothing(self):
+        # The TV's clock is two days behind. It says what it thinks the time is, so its times are put right here.
+        behind = 2 * 86_400_000
+        server.save_place(place(updated=self.ago(10), p=5))
+        clock = server._now_ms() - behind
+        got = server.save_place(place(updated=clock - 60_000, p=9, clock=clock, finished=[
+            {"ch": "3", "n": 3, "src": "md", "at": clock - 120_000}]))
+        self.assertEqual(got["p"], 9)
+        self.assertLess(abs(got["updated"] - self.ago(1)), 2_000)
+        self.assertLess(abs(server.HISTORY.get("log")["items"][0]["at"] * 1000 - self.ago(2)), 3_000)
+        server.drop_place(7, clock, clock)
+        self.assertTrue(server.all_places()["7"]["dropped"])
+
+    def test_a_device_hears_that_another_read_on_meanwhile(self):
+        tv = server.place_update(place(updated=self.ago(30), dev="tv"))["place"]
+        phone = server.place_update(place(updated=self.ago(20), dev="phone", cid=MD_CHAPTER[:-1] + "9", ch="8", p=3, synced=tv["updated"]))
+        self.assertIsNone(phone["other"])
+        got = server.place_update(place(updated=self.ago(1), dev="tv", p=6, synced=tv["updated"]))
+        self.assertEqual((got["place"]["p"], got["other"]["ch"], got["other"]["p"]), (6, "8", 3))   # its own place wins, but it is told
+        self.assertIsNone(server.place_update(place(updated=self.ago(0), dev="tv", p=7, synced=got["place"]["updated"]))["other"])
+
+    def test_odd_finished_lists_are_dropped(self):
+        for bad in ("x", [1], [{"ch": "3"}], [{"ch": "3", "at": "now"}], [{"ch": "\x00", "at": 5}]):
+            server.save_place(place(updated=self.ago(5), finished=bad))
+        self.assertIsNone(server.HISTORY.get("log"))
+
+
+class LateFinishes(Base):
+    """A chapter finished offline reaches AniList later: up only, and never over what was set by hand after it."""
+
+    def test_set_by_hand_after_the_chapter_was_finished(self):
+        al = self.fake(progress=9, status="CURRENT")
+        before = server._now_ms() - 60_000
+        server.set_progress(1, 4)
+        al.sent.clear()
+        self.assertFalse(server.mark_read(1, 9, before)["changed"])
+        self.assertEqual(al.sent, [])
+        self.assertTrue(server.mark_read(1, 5, server._now_ms() + 1)["changed"])   # and reading on counts again
+
+    def test_the_same_one_twice_is_sent_once(self):
+        al = self.fake(progress=1, status="CURRENT")
+        at = server._now_ms()
+        server.mark_read(1, 2, at)
+        self.assertFalse(server.mark_read(1, 2, at)["changed"])
+        self.assertEqual(len(al.sent), 1)
+
+
+PICKED = "01J0P1CKPCKPCKPCKPCKPCKPCK"
+
+
+class Picks(Base):
+    """The title picked by hand at a source, and the source preferred: the owner's, on every device."""
+
+    def setUp(self):
+        super().setUp()
+        self.kept = server.check_pick, server.resolve, server.info
+        server.check_pick = lambda *_: True
+        server.chapter_cache.data.clear()
+
+    def tearDown(self):
+        server.check_pick, server.resolve, server.info = self.kept
+        super().tearDown()
+
+    def test_the_last_choice_wins_whatever_order_they_arrive_in(self):
+        server.save_pick({"id": 7, "wc": PICKED, "at": 2_000})
+        server.save_pick({"id": 7, "wc": None, "src": "md", "at": 1_000})   # an older one, sent late
+        self.assertEqual(server.picks_of(7), {"wc": PICKED, "src": "md"})
+        server.save_pick({"id": 7, "wc": None, "at": 3_000})
+        self.assertEqual(server.picks_of(7), {"wc": None, "src": "md"})
+
+    def test_only_real_ids(self):
+        for bad in ({"id": 7, "wc": "x"}, {"id": 7, "md": PICKED}, {"id": 7, "src": "xx"}, {"id": "7", "wc": PICKED}, {"id": 7}):
+            with self.assertRaises(server.Problem, msg=str(bad)):
+                server.save_pick(bad)
+
+    def test_a_title_of_another_entry_is_not_kept(self):
+        def refuse(*_):
+            raise server.Problem(404, "That title belongs to another AniList entry.")
+        server.check_pick = refuse
+        with self.assertRaises(server.Problem):
+            server.save_pick({"id": 7, "wc": PICKED})
+        self.assertEqual(server.picks_of(7), {})
+
+    def test_new_chapters_are_looked_up_in_the_picked_title(self):
+        server.save_pick({"id": 7, "wc": PICKED})
+        server.resolve = lambda kind, al, titles, pick: {"match": None, "candidates": [], "error": None,
+                                                         "chapters": [{"id": "x", "n": 5.0}] if pick == PICKED else []}
+        server._warm(7, ["T"])
+        self.assertEqual(server.sources.get("7")["latest"]["n"], "5")
 
 
 class History(Base):
@@ -534,15 +687,18 @@ class Routes(Base):
     def test_a_guest_changes_nothing(self):
         self.fake(progress=1, status="CURRENT")
         for path, body in (("/api/read", {"id": 1, "ch": 2}), ("/api/progress", {"id": 1, "ch": 0}),
-                           ("/api/score", {"id": 1, "score": 5}), ("/api/place", place()), ("/api/places/clear", {})):
+                           ("/api/score", {"id": 1, "score": 5}), ("/api/place", place()), ("/api/places/clear", {}),
+                           ("/api/pick", {"id": 1, "wc": PICKED})):
             self.assertEqual(self.call(path, body)[0], 403, path)
         self.assertEqual(server.anilist_as_user.sent, [])
-        self.assertEqual(server.PLACES.data, {})
+        self.assertEqual((server.PLACES.data, server.PICKS.data), ({}, {}))
 
     def test_a_guest_sees_no_places_or_history(self):
         server.save_place(place())
+        server.PICKS.put("7", {"wc": PICKED, "at": {"wc": 1}})
         server.note_history({"id": 1, "ch": "1"})
-        self.assertEqual(json.loads(self.call("/api/places")[2]), {"places": {}, "cleared": 0})
+        got = json.loads(self.call("/api/places")[2])
+        self.assertEqual((got["places"], got["cleared"], got["picks"]), ({}, 0, {}))
         self.assertEqual(json.loads(self.call("/api/history")[2])["items"], [])
 
     def test_the_owner_keeps_places_and_history(self):
@@ -553,6 +709,25 @@ class Routes(Base):
         self.assertEqual(json.loads(self.call("/api/history", token=True)[2])["stats"]["total"], 1)
         self.assertEqual(self.call("/api/place", {"id": 7, "drop": True}, token=True)[0], 200)
         self.assertTrue(json.loads(self.call("/api/places", token=True)[2])["places"]["7"]["dropped"])
+
+    def test_a_stored_pick_is_used_for_the_owner_only(self):
+        asked, kept = [], (server.info, server.chapters)
+        server.info = lambda i: {"romaji": "T", "english": "", "title": "T"}
+        server.chapters = lambda al, titles, picks, *_a, **_k: asked.append(picks) or {"sources": {}, "prefer": "md"}
+        server.PICKS.put("7", {"wc": PICKED, "at": {"wc": 1}})
+        try:
+            other = PICKED[:-1] + "A"
+            self.call("/api/chapters?id=7", token=True)
+            self.call(f"/api/chapters?id=7&wc={other}", token=True)   # a device that has not heard of it yet
+            self.call(f"/api/chapters?id=8&wc={other}", token=True)   # nothing stored: what the page asks
+            self.call(f"/api/chapters?id=7&wc={other}")
+        finally:
+            server.info, server.chapters = kept
+        self.assertEqual([p["wc"] for p in asked], [PICKED, PICKED, other, None])
+
+    def test_the_answer_says_what_time_it_is_here(self):
+        now = json.loads(self.call("/api/places", token=True)[2])["now"]
+        self.assertLess(abs(now - server._now_ms()), 5_000)
 
     def test_the_owner_sets_progress_and_score(self):
         al = self.fake(progress=9, status="CURRENT")
