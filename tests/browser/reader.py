@@ -389,14 +389,25 @@ class Offline(Base):
         self.assertEqual([i["ch"] for i in fake.server.HISTORY.get("log")["items"]], ["1", "2", "3"])
 
     def test_anilist_down_for_a_while(self):
-        d = self.device().go("/library")
+        d = self.device().read(PAGED, 1, 7)
         app.anilist_up = False
-        d.read(PAGED, 1, 7)
         d.tap()
         d.tap()
         d.wait("() => document.querySelector('#rEnd .al-line')?.textContent.includes('as soon as')")
         app.anilist_up = True
         until(lambda: progress(PAGED) == 1, 15, "AniList hears of chapter 1")
+
+    def test_anilist_down_before_the_title_was_opened(self):
+        # Which chapter it is cannot be told then; it is found out later, and the finished chapter still counts.
+        d = self.device().go("/library")
+        app.anilist_up = False
+        d.read(PAGED, 1, 7)
+        d.tap()
+        d.tap()
+        app.anilist_up = True
+        d.wait("() => document.querySelector('#rCh').textContent === 'Ch. 1'", seconds=60)
+        until(lambda: progress(PAGED) == 1, 20, "AniList hears of chapter 1")
+        self.assertEqual(stored(PAGED).get("read"), ["1"])
 
     def test_progress_set_by_hand_beats_a_chapter_finished_before_it(self):
         phone, pc = self.device(), self.device(PC)
@@ -426,7 +437,7 @@ class Offline(Base):
         d = self.device().save_offline(PAGED)
         app.chapters[PAGED].append(("1", 7))
         self.addCleanup(app.chapters[PAGED].pop)
-        for c in (fake.server.cache, fake.server.chapter_cache):
+        for c in (fake.server.cache, fake.server.chapter_cache, fake.server.list_cache):
             c.data.clear()
         app.slow = {"/api/chapters": 6}
         d.go(f"/manga/{PAGED}")
@@ -459,18 +470,19 @@ class Offline(Base):
     def test_a_save_cut_short_is_not_taken_for_a_saved_chapter(self):
         d = self.device().go(f"/manga/{PAGED}").worker()
         d.page.wait_for_selector(".chrow")
-        app.image_delay = 0.4
+        app.image_delay, app.pages[PAGED] = 0.4, 20
+        self.addCleanup(app.pages.update, {PAGED: 8})
         d.page.click("#chSave")
         until(lambda: len(app.image_log) >= 4, what="the first images saved")
         d.lose()
-        d.wait("() => /could not|image|fetch/i.test(document.querySelector('#toast').textContent)")
+        d.wait("() => document.querySelector('#toast').textContent.includes('Saved 0 of 3')")
         self.assertEqual(d.page.locator(".chrow.saved").count(), 0)
         d.back_online()
         app.image_delay = 0
         seen = len(app.image_log)
         d.page.click("#chSave")
         d.wait("() => document.querySelectorAll('.chrow.saved').length === 3", seconds=30)
-        self.assertLess(len(app.image_log) - seen, 24)   # it went on from where it was
+        self.assertLess(len(app.image_log) - seen, 60)   # it went on from where it was
 
 
 if __name__ == "__main__":
