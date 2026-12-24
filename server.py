@@ -990,7 +990,7 @@ def md_chapters(manga_id):
 
 
 def _md_chapters(manga_id):
-    """English chapters MangaDex itself hosts, one per chapter number (the group with the most chapters wins a tie)."""
+    """English chapters MangaDex itself hosts, one row per chapter (see one_per_chapter)."""
     raw, offset, total = [], 0, None
     while total is None or offset < min(total, 5000):
         data = md_get(f"/manga/{manga_id}/feed", {
@@ -1008,16 +1008,72 @@ def _md_chapters(manga_id):
                       if r.get("type") == "scanlation_group" and r.get("attributes")), "") or ""
         rows.append({"id": c["id"], "n": chapter_number(a.get("chapter")), "title": a.get("title") or "", "group": group,
                      "date": a.get("readableAt") or a.get("publishAt") or "", "pages": a.get("pages") or 0, "vol": a.get("volume") or ""})
-    weight = {}
+    return one_per_chapter(rows)
+
+
+def best_by(rows, key):
+    """One row per key(row), in first-seen order: the group with the most chapters wins, then the newest upload."""
+    weight, best = {}, {}
     for r in rows:
         weight[r["group"]] = weight.get(r["group"], 0) + 1
-    best = {}
     for r in rows:
-        key = r["n"] if r["n"] is not None else r["id"]
-        old = best.get(key)
+        k = key(r)
+        old = best.get(k)
         if not old or (weight[r["group"]], r["date"]) > (weight[old["group"]], old["date"]):
-            best[key] = r
-    return list(best.values())
+            best[k] = r
+    return best
+
+
+def restarts(rows):
+    """True when the chapter numbers start again in each volume (anthologies, some older series). MangaDex has a flag
+    for this but nobody sets it, so it is read from the numbers: a later volume starts no higher than an earlier one
+    and shares at least half of its numbers. Groups that disagree about one chapter's volume do not add up to that."""
+    volumes = {}
+    for r in rows:
+        if chapter_number(r["vol"]) is not None and r["n"] is not None and r["n"] >= 1:
+            volumes.setdefault(chapter_number(r["vol"]), set()).add(int(r["n"]))
+    found = [volumes[v] for v in sorted(volumes)]
+    return any(min(b) <= min(a) and 2 * len(a & b) >= min(len(a), len(b))
+               for i, b in enumerate(found) for a in found[:i])
+
+
+OLD_MARKS_UNTIL = "2026-12-26"   # until then a chapter of such a title was marked read by its bare number
+
+
+def one_per_chapter(rows):
+    """The rows a reader sees: one per chapter number. Where numbers restart in each volume it is one per volume and
+    number, in reading order, and each row also has:
+      key   what it is marked read by ("v2:3"; elsewhere the number does),
+      abs   its number counted through the volumes, which is what AniList's progress means,
+      old   on the one row a bare number marked read before stands for."""
+    if not restarts(rows):
+        return list(best_by(rows, lambda r: r["n"] if r["n"] is not None else r["id"]).values())
+    number = lambda text: 1e9 if chapter_number(text) is None else chapter_number(text)  # noqa: E731
+    out = sorted((dict(r) for r in best_by(rows, lambda r: (r["vol"], r["n"]) if r["n"] is not None else r["id"]).values()),
+                 key=lambda r: (number(r["vol"]), r["vol"], r["n"] is None, r["n"] or 0))
+    whole = 0
+    for r in out:
+        if r["n"] is None:
+            continue
+        r["key"] = f"v{r['vol']}:{label_of(r['n'])}"
+        if r["n"] >= 1 and r["n"] == int(r["n"]):
+            whole += 1
+            r["abs"] = whole
+        else:   # an extra (0, 3.5) comes after the chapter before it and does not count as one
+            r["abs"] = whole + (r["n"] % 1 or 0.5)
+    # A bare number stood for the row the old list showed; in a title that began to restart later, for its first one.
+    shown = best_by([r for r in rows if r["n"] is not None and r["date"] < OLD_MARKS_UNTIL], lambda r: r["n"])
+    for r in sorted((r for r in rows if r["n"] is not None), key=lambda r: r["date"]):
+        shown.setdefault(r["n"], r)
+    for r in out:
+        if r["n"] is not None and shown[r["n"]]["vol"] == r["vol"]:
+            r["old"] = label_of(r["n"])
+    return out
+
+
+def counted(row):
+    """A chapter's number as AniList counts it."""
+    return row.get("abs", row["n"])
 
 
 def md_pages(chapter_id, saver=False):
@@ -1313,7 +1369,7 @@ def chapters(al_id, titles, picks, force=False, guest=False):
         finally:
             if guest:
                 guest_slots.release()
-        top = {k: max((c["n"] for c in v["chapters"] if c["n"] is not None), default=-1) for k, v in found.items()}
+        top = {k: max((counted(c) for c in v["chapters"] if c["n"] is not None), default=-1) for k, v in found.items()}
         prefer = "md" if found["md"]["chapters"] and top["md"] >= top["wc"] else "wc" if found["wc"]["chapters"] else "md"
         latest = max(top.values())
         if latest >= 0 and not any(picks.values()):
