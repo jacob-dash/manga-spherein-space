@@ -21,6 +21,12 @@ test('numbers that go on: labels, marks and picking up are as they always were',
     assert.equal(Rules.pickUp(list, 'md', {}, 4), null);
 });
 
+test('after a chapter with no number comes the next one in the list', () => {
+    const list = [{id: 'p1', n: null, title: 'Prologue 1'}, {id: 'p2', n: null, title: 'Prologue 2'}, ...plain(1, 2)];
+    const done = cid => Rules.pickUp(list, 'wc', {src: 'wc', cid, n: null, done: true, read: ['Prologue 1']}).c.id;
+    assert.deepEqual([done('p1'), done('p2')], ['p2', 'c1']);
+});
+
 test('numbers that restart: every chapter has its own mark', () => {
     assert.equal(new Set(split.map(Rules.mark)).size, 6);
     assert.equal(Rules.label(split[3]), '1 (vol. 2)');

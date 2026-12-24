@@ -1286,6 +1286,11 @@ def _wc_chapters(series_id):
         rows.append({"id": m[1], "n": n, "title": "" if re.fullmatch(r"(Chapter|Episode)\s*[\d.]+", name) else name,
                      "group": "", "date": when[1] if when else "", "pages": 0, "vol": ""})
     rows.reverse()   # the site lists the newest first
+    # "Prologue 3" beside a "Chapter 3" is not chapter 3: it goes by its name, and AniList is not told a number.
+    plain_numbers = {r["n"] for r in rows if not r["title"]}
+    for r in rows:
+        if r["title"] and r["n"] in plain_numbers:
+            r["n"] = None
     return rows
 
 
@@ -1469,9 +1474,9 @@ def clean_place(data):
     if isinstance(n, bool) or not (n is None or (isinstance(n, (int, float)) and 0 <= n < 100000)):
         raise Problem(400, "Bad request")
     read = data.get("read") if isinstance(data.get("read"), list) else []
-    read = [r for r in read if _text(r, 60)][-PLACE_READ_MAX:]
+    read = [r for r in read if _text(r, 120)][-PLACE_READ_MAX:]
     out = {"id": media_id, "src": src, "cid": cid, "updated": updated, "n": n, "read": read,
-           "ch": _text(data.get("ch"), 24) or "?", "title": _text(data.get("title"), 300) or "",
+           "ch": _text(data.get("ch"), 120) or "?", "title": _text(data.get("title"), 300) or "",
            "cover": _https(data.get("cover")), "banner": _https(data.get("banner")),
            "p": _count(data.get("p"), 10000) or 1, "total": _count(data.get("total"), 10000) or 0, "done": data.get("done") is True}
     if data.get("mode") in ("paged", "strip"):

@@ -233,6 +233,20 @@ class MangaDexChapters(Base):
         self.assertEqual(server.sources.get("9")["latest"]["n"], "6")
 
 
+class WeebCentralChapters(Base):
+    def test_a_prologue_does_not_share_numbers_with_the_chapters(self):
+        # Berserk there: "Prologue 1" to "Prologue 16", then "Chapter 1" on. Newest first, as the site lists them.
+        names = ["Chapter 3", "Chapter 2", "Chapter 1", "Special 9", "Prologue 2", "Prologue 1"]
+        html = "".join(f'<a href="https://weebcentral.com/chapters/{WC_CHAPTER[:-1]}{i}"><span class="">{n}</span></a>' for i, n in enumerate(names))
+        kept, server.wc_get = server.wc_get, lambda *_a, **_k: html
+        try:
+            got = server._wc_chapters("x")
+        finally:
+            server.wc_get = kept
+        self.assertEqual([(r["n"], r["title"]) for r in got],
+                         [(None, "Prologue 1"), (None, "Prologue 2"), (9, "Special 9"), (1, ""), (2, ""), (3, "")])
+
+
 def place(**kw):
     base = {"id": 7, "src": "md", "cid": MD_CHAPTER, "ch": "3", "n": 3, "p": 5, "total": 20, "done": False,
             "read": ["1", "2"], "title": "A title", "cover": "https://example.org/c.jpg", "updated": 1_000}
