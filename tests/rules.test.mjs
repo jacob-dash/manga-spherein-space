@@ -77,7 +77,7 @@ for (const c of cases.places) test('places: ' + c.name, () => {
     assert.deepEqual(twice.all, got.all);
 });
 for (const c of cases.picks) test('picks: ' + c.name, () => {
-    const got = Rules.mergePicks(c.mine, c.theirs), {send, ...titles} = c.expect;
+    const got = Rules.mergePicks(c.mine, c.theirs, c.shift || 0), {send, ...titles} = c.expect;
     assert.deepEqual(got.send, send);
     for (const [k, want] of Object.entries(titles)) for (const [f, v] of Object.entries(want)) assert.deepEqual(got.all[k][f], v);
 });
@@ -92,4 +92,7 @@ test('what becomes of a report', () => {
     assert.equal(v(502, true), 'keep');     // AniList is down
     assert.equal(v(409, true), 'keep');     // AniList has to be connected again
     assert.equal(v(400, true), 'refused');
+    assert.equal(v(404, true, 'Not found'), 'keep');   // a server from before this kind of report
+    assert.equal(v(404, true, 'That title was not found.'), 'refused');
+    assert.equal(v(403, true), 'keep');     // signed in differently for now
 });

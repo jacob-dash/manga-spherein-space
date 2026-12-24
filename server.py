@@ -855,6 +855,8 @@ def set_progress(media_id, chapter, status=None):
             status = "CURRENT"
     was = {"was": progress, "wasStatus": current}
     if chapter == progress and status == current:
+        if not DRY_RUN:
+            PROGRESS_SETS.put(str(media_id), {"at": _now_ms()})
         return {"progress": progress, "status": current, "changed": False, **was}
     if DRY_RUN:
         log(f"[anilist] dry run: would set {media_id} to exactly chapter {chapter} ({status}; was {progress}, {current or 'not listed'})")
@@ -1009,9 +1011,14 @@ def _md_chapters(manga_id):
             continue
         group = next(((r.get("attributes") or {}).get("name") for r in c.get("relationships") or []
                       if r.get("type") == "scanlation_group" and r.get("attributes")), "") or ""
-        rows.append({"id": c["id"], "n": chapter_number(a.get("chapter")), "title": a.get("title") or "", "group": group,
+        rows.append({"id": c["id"], "n": chapter_number(a.get("chapter")), "title": short_title(a.get("title")), "group": group,
                      "date": a.get("readableAt") or a.get("publishAt") or "", "pages": a.get("pages") or 0, "vol": a.get("volume") or ""})
     return one_per_chapter(rows)
+
+
+def short_title(text):
+    """A chapter's title: what one without a number is marked read by, so short and plain enough to be kept."""
+    return CONTROL.sub("", text or "").strip()[:110].strip()
 
 
 def best_by(rows, key):
@@ -1029,15 +1036,26 @@ def best_by(rows, key):
 
 def restarts(rows):
     """True when the chapter numbers start again in each volume (anthologies, some older series). MangaDex has a flag
-    for this but nobody sets it, so it is read from the numbers: a later volume starts no higher than an earlier one
-    and shares at least half of its numbers. Groups that disagree about one chapter's volume do not add up to that."""
-    volumes = {}
+    for this but nobody sets it, so it is read from the numbers. A volume starts over when it begins at the title's
+    first number, has no large gaps and shares half of its numbers with an earlier one. Files put under the wrong volume
+    can look like that too, and a title split by mistake tells AniList wrong numbers. So it takes one group that itself
+    did two such volumes, or at least two later volumes, and half of them all, that start over."""
+    volumes, groups = {}, {}
     for r in rows:
-        if chapter_number(r["vol"]) is not None and r["n"] is not None and r["n"] >= 1:
-            volumes.setdefault(chapter_number(r["vol"]), set()).add(int(r["n"]))
-    found = [volumes[v] for v in sorted(volumes)]
-    return any(min(b) <= min(a) and 2 * len(a & b) >= min(len(a), len(b))
-               for i, b in enumerate(found) for a in found[:i])
+        vol = chapter_number(r["vol"])
+        if vol is not None and r["n"] is not None and r["n"] >= 1:
+            volumes.setdefault(vol, set()).add(int(r["n"]))
+            groups.setdefault(r["group"], {}).setdefault(vol, set()).add(int(r["n"]))
+    if len(volumes) < 2:
+        return False
+    first = min(min(v) for v in volumes.values())
+
+    def starting_over(by_volume, shared):
+        found = [by_volume[v] for v in sorted(by_volume)]
+        return sum(min(b) == first and 2 * len(b) > max(b) - first
+                   and any(len(a & b) >= max(shared, min(len(a), len(b)) / 2) for a in found[:i])
+                   for i, b in enumerate(found))
+    return starting_over(volumes, 1) >= max(2, (len(volumes) - 1) / 2) or any(starting_over(g, 2) for g in groups.values())
 
 
 OLD_MARKS_UNTIL = "2026-12-26"   # until then a chapter of such a title was marked read by its bare number
@@ -1286,7 +1304,7 @@ def _wc_chapters(series_id):
         num = re.search(r"(\d+(?:\.\d+)?)\s*$", name)
         when = re.search(r'datetime="([^"]+)"', body)
         n = chapter_number(num[1]) if num else None
-        rows.append({"id": m[1], "n": n, "title": "" if re.fullmatch(r"(Chapter|Episode)\s*[\d.]+", name) else name,
+        rows.append({"id": m[1], "n": n, "title": "" if re.fullmatch(r"(Chapter|Episode)\s*[\d.]+", name) else short_title(name),
                      "group": "", "date": when[1] if when else "", "pages": 0, "vol": ""})
     rows.reverse()   # the site lists the newest first
     # "Prologue 3" beside a "Chapter 3" is not chapter 3: it goes by its name, and AniList is not told a number.
@@ -1347,12 +1365,14 @@ def save_pick(data):
     for kind in ("md", "wc"):
         if new.get(kind):
             check_pick(kind, media_id, new[kind])
-    at = event_time(data.get("at"), data.get("clock"))
+    # `at` 1: chosen before picks were kept here, nobody knows when. Taken only where nothing else is.
+    early = data.get("at") == 1
+    at = 1 if early else event_time(data.get("at"), data.get("clock"))
 
     def merge(doc):
         times = doc.setdefault("at", {})
         for k, v in new.items():
-            if at >= times.get(k, 0):
+            if (k not in times) if early else at >= times.get(k, 0):
                 doc[k], times[k] = v, at
         return dict(doc)
     return PICKS.change_one(str(media_id), merge)

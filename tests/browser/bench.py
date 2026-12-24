@@ -1,14 +1,14 @@
 """Measures the reader as a phone sees it: how long a chapter takes to open, a page to turn, how steady a long strip is
 and how much memory it takes. Prints one line per figure; run it before and after a change to the reader.
 
-    heavy -n manga "$LOCALAPPDATA/Programs/Python/Python313/python.exe" tests/browser/bench.py [folder of another checkout]
+    heavy -n manga "$LOCALAPPDATA/Programs/Python/Python313/python.exe" tests/browser/bench.py [folder of another checkout] [--open]
 """
 import statistics
 import sys
 import time
 from pathlib import Path
 
-here = Path(sys.argv[1]).resolve() / "tests" / "browser" if len(sys.argv) > 1 else Path(__file__).resolve().parent
+here = Path(sys.argv[1]).resolve() / "tests" / "browser" if len(sys.argv) > 1 and sys.argv[1] != "--open" else Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
 import fake  # noqa: E402
 import psutil  # noqa: E402
@@ -64,13 +64,19 @@ def main():
                 return ctx, page
 
             # A chapter opened cold (a link): the title, its chapter list and its pages each take a while.
-            app.reset()
-            app.slow = {"/api/info": 0.6, "/api/chapters": 1.5, "/api/pages": 0.6, "/api/reading": 1.5}
-            t = time.monotonic()
-            ctx, page = phone(f"/manga/{PAGED}/md/{md_id(PAGED, 1)}")
-            wait(page, SHOWN)
-            say("cold open, s", round(time.monotonic() - t, 2))
-            ctx.close()
+            # Several times, the first not counted: it is mostly the browser starting.
+            took = []
+            for _ in range(6):
+                app.reset()
+                app.slow = {"/api/info": 0.6, "/api/chapters": 1.5, "/api/pages": 0.6, "/api/reading": 1.5}
+                t = time.monotonic()
+                ctx, page = phone(f"/manga/{PAGED}/md/{md_id(PAGED, 1)}")
+                wait(page, SHOWN)
+                took.append(round(time.monotonic() - t, 2))
+                ctx.close()
+            say("cold open, s (median, each)", (statistics.median(took[1:]), took))
+            if "--open" in sys.argv:
+                return
 
             # The next chapter right after one was finished: AniList is asked for the list again meanwhile.
             app.reset()

@@ -62,6 +62,20 @@ async function savedApi(key) {
     return old && c.match(old);
 }
 
+// The page is told that it got a saved copy: it asks again soon (web/index.html, freshen).
+function marked(r) {
+    const headers = new Headers(r.headers);
+    headers.set('X-Saved-Copy', '1');
+    return new Response(r.body, {status: r.status, headers});
+}
+// A title or chapter list kept with a saved chapter follows the newest answer, unless a source failed in that one.
+async function renew(key, r) {
+    const c = await caches.open(OFF);
+    if (!(await c.match(key))) return;
+    const d = await r.clone().json();
+    if (!Object.values(d.sources || {}).some(s => s.error)) await c.put(key, r);
+}
+
 self.addEventListener('fetch', e => {
     const req = e.request;
     if (req.method !== 'GET') return;
@@ -75,8 +89,13 @@ self.addEventListener('fetch', e => {
         const key = apiKey(req.url), again = url.searchParams.get('refresh') === '1';
         if (key) {
             // Lists are kept as last seen; pages, chapters and titles only when saved for offline.
-            const take = r => { if (r.ok && !url.pathname.match(/^\/api\/(pages|chapters|info)$/)) { const copy = r.clone(); e.waitUntil(caches.open(API).then(c => c.put(key, copy))); } };
-            const get = () => live(e, () => savedApi(key), take, again ? 30_000 : PATIENCE)
+            const take = r => {
+                if (!r.ok) return;
+                const copy = r.clone();
+                if (!url.pathname.match(/^\/api\/(pages|chapters|info)$/)) e.waitUntil(caches.open(API).then(c => c.put(key, copy)));
+                else if (url.pathname !== '/api/pages') e.waitUntil(renew(key, copy).catch(() => {}));
+            };
+            const get = () => live(e, () => savedApi(key).then(r => r && marked(r)), take, again ? 30_000 : PATIENCE)
                 .catch(() => new Response(JSON.stringify({error: 'You are offline, and this was not saved.'}), {status: 503, headers: {'Content-Type': 'application/json'}}));
             e.respondWith(url.pathname === '/api/pages' && !again ? savedApi(key).then(r => r || get()) : get());
             return;
@@ -151,7 +170,9 @@ async function sendLate() {
             const r = await fetch(q.url, {method: 'POST', credentials: 'same-origin', headers: {Accept: 'application/json', 'Content-Type': 'application/json'},
                 body: JSON.stringify({...q.body, clock: Date.now()})});
             const ours = !r.redirected && (r.headers.get('content-type') || '').includes('json');
-            if (!ours || r.status >= 500 || [401, 408, 409, 425, 429].includes(r.status)) left.push(q);
+            // The same as Rules.verdict in web/index.html. (A place is also still `dirty` there, and is sent again by the page.)
+            const missing = r.status === 404 && (await r.json().catch(() => ({}))).error === 'Not found';
+            if (!ours || missing || r.status >= 500 || [401, 403, 408, 409, 425, 429].includes(r.status)) left.push(q);
         } catch { left.push(q); }
     }
     if (!left.length) { await c.delete('/outbox'); return; }

@@ -422,6 +422,18 @@ class Offline(Base):
         self.assertLess(time.monotonic() - t, 14)
         d.wait_at("Ch. 2", 1)
 
+    def test_a_slow_answer_does_not_hide_a_new_chapter(self):
+        d = self.device().save_offline(PAGED)
+        app.chapters[PAGED].append(("1", 7))
+        self.addCleanup(app.chapters[PAGED].pop)
+        for c in (fake.server.cache, fake.server.chapter_cache):
+            c.data.clear()
+        app.slow = {"/api/chapters": 6}
+        d.go(f"/manga/{PAGED}")
+        d.wait("() => document.querySelectorAll('.chrow').length === 6")   # the saved list, meanwhile
+        app.slow = {}
+        d.wait("() => document.querySelectorAll('.chrow').length === 7", seconds=25)
+
     def test_a_saved_chapter_lasts_when_the_connection_goes_half_way(self):
         d = self.device().save_offline(PAGED)
         app.server_shift += 1          # MangaDex hands out another image server from now on
