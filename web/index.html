@@ -659,7 +659,7 @@ const Rules = (() => {
             const unsent = here.some(m => !there.has(m)) || Boolean(e.fin?.length);
             if (read.length !== here.length) changed = true;
             if (s.dev && s.dev !== dev && s.updated > (e.synced || 0) && (s.cid !== e.cid || s.p !== e.p)) elsewhere[k] = s;
-            const older = e.synced == null && !e.dirty ? (e.updated || 0) <= s.updated + shift : !e.dirty || s.updated + shift > e.updated;
+            const older = e.synced == null && !e.dirty ? (e.updated || 0) <= s.updated + shift : !e.dirty || ((!s.dev || s.dev !== dev) && s.updated + shift > e.updated);   // its own last report is older than what it did since
             if (older) {
                 if (s.cid !== e.cid || s.p !== e.p || s.done !== e.done) changed = true;
                 const {dirty, fin, born, ...rest} = e;
@@ -679,8 +679,8 @@ const Rules = (() => {
         for (const k of new Set([...Object.keys(mine), ...Object.keys(theirs)])) {
             const a = mine[k] || {}, b = theirs[k] || {}, out = {...a, at: {...a.at}};
             for (const f of ['md', 'wc', 'src']) {
-                const here = a.at?.[f] || 0, there = b.at?.[f] ? b.at[f] + shift : 0;
-                if (there && there >= here) { out[f] = b[f]; out.at[f] = there; }
+                const here = a.at?.[f] || 0, t = b.at?.[f], there = !t ? 0 : t === 1 ? 1 : Math.max(1, t + shift);
+                if (there && (there >= here || a[f] === b[f])) { out[f] = b[f]; out.at[f] = there; }
                 else if (a[f] !== undefined && there < Math.max(here, 1)) send.push([k, f, a[f], here || 1]);
             }
             all[k] = out;
@@ -689,9 +689,9 @@ const Rules = (() => {
     }
     // What becomes of a report by its answer's status, `ours` when this site itself answered (not nothing, a sign-in
     // page or an error page on the way): 'done', 'later' (they all wait), 'keep' (only this one waits: AniList is
-    // down) or 'refused' (never sent again).
-    const verdict = (status, ours) => !ours || status === 401 ? 'later' : status >= 200 && status < 300 ? 'done'
-        : status >= 500 || [408, 409, 425, 429].includes(status) ? 'keep' : 'refused';
+    // down, or this copy of the site is from before this kind of report) or 'refused' (never sent again).
+    const verdict = (status, ours, error = '') => !ours || status === 401 ? 'later' : status >= 200 && status < 300 ? 'done'
+        : status >= 500 || [403, 408, 409, 425, 429].includes(status) || (status === 404 && error === 'Not found') ? 'keep' : 'refused';
     return {label, mark, num, isRead, pickUp, position, following, mergePlaces, mergePicks, verdict};
 })();
 </script>
@@ -758,6 +758,7 @@ async function api(path, body) {
     if (r.status === 401 && body === undefined) { location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search); throw new Error('Sign in first'); }
     let data = {}; try { data = await r.json(); } catch {}
     if (!r.ok) throw new Error(data.error || 'Something went wrong. Try again.');
+    if (r.headers.get('X-Saved-Copy')) data.savedCopy = true;   // web/sw.js: the network took too long
     return data;
 }
 let toastTimer;
@@ -828,14 +829,16 @@ async function sendAll() {
     for (const q of pending()) {
         const a = await ask(q.url, {method: 'POST', headers: {Accept: 'application/json', 'Content-Type': 'application/json'},
             body: JSON.stringify({...q.body, clock: Date.now()})}, 40_000);
-        const v = Rules.verdict(a.status, a.ours);
+        const v = Rules.verdict(a.status, a.ours, a.data.error);
         if (v === 'later') break;
         if (v === 'keep') { heard[q.key] = {waiting: true, error: a.data.error}; continue; }
         heard[q.key] = v === 'done' ? a.data : {refused: true, error: a.data.error};
         if (q.key.startsWith('place:')) placeSent(q.key.slice(6), q.body, a.data, v);
         else unqueue(q.key, q.body);
         if (q.key.startsWith('read:') && v === 'done') heardByAniList(q.body, a.data);
-        if (q.key.startsWith('pick:') && v === 'refused') pickRefused(q.body, a.data);
+        if (v !== 'refused') continue;
+        if (q.key.startsWith('pick:')) pickRefused(q.body, a.data);
+        else if (q.key.startsWith('read:') && a.data.error) toast(a.data.error);
     }
 }
 function placeSent(k, sent, answer, v) {
@@ -844,15 +847,19 @@ function placeSent(k, sent, answer, v) {
     const p = answer.place || {};
     if (p.dropped && e.updated === sent.updated) delete all[k];   // removed on another device after this
     else {
-        const noted = new Set(sent.finished.map(f => f.mark + f.at));
+        // A copy of the site from before 2026-12-25 answers without `other` and has not noted the finished chapters.
+        const noted = new Set('other' in answer || v === 'refused' ? sent.finished.map(f => f.mark + f.at) : []);
         e.fin = (e.fin || []).filter(f => !noted.has(f.mark + f.at));
         if (!e.fin.length) delete e.fin;
         if (p.read) e.read = [...new Set([...p.read, ...(e.read || [])])].slice(-3000);
         if (p.updated) e.synced = p.updated;
-        if (e.updated === sent.updated) delete e.dirty;   // a refused one would be refused again
+        if (e.updated === sent.updated && !e.fin) delete e.dirty;   // a refused one would be refused again
         all[k] = e;
         // Its place gave way to a newer one: that is where the title goes on.
-        if (!e.dirty && p.cid && !p.dropped) all[k] = Rules.mergePlaces({[k]: e}, {places: {[k]: p}, cleared: 0}, clockShift, DEV).all[k];
+        if (!e.dirty && p.cid && !p.dropped) {
+            const at = Rules.mergePlaces({[k]: e}, {places: {[k]: p}, cleared: 0}, clockShift, DEV).all[k];
+            if (at) all[k] = at; else delete all[k];   // removed elsewhere after this, and read again there: the next sync brings that
+        }
     }
     write(LIB, all);
     if (v === 'done' && answer.other) readElsewhere(k, answer.other);
@@ -892,7 +899,7 @@ function syncPlaces() {
         for (const k of Object.keys(places)) if (out['drop:' + k]?.body.at - shift >= places[k].updated || places[k].updated <= cleared) delete places[k];
         const m = Rules.mergePlaces(library(), {places, cleared}, shift, DEV);
         write(LIB, newest150(m.all));
-        const p = takePicks(d.picks || {}, shift);
+        const p = d.picks ? takePicks(d.picks, shift) : false;   // none: a copy of the site from before picks
         for (const [k, s] of Object.entries(m.elsewhere)) readElsewhere(k, s);
         flush();
         return m.changed || p;
@@ -1040,20 +1047,20 @@ function loadReading(force = false) {
     if (!force && readingData && !readingData.failed && Date.now() - readingAt < 3 * 60_000) return Promise.resolve(readingData);
     if (!force && readingLoad) return readingLoad;
     return readingLoad = api('/api/reading' + (force ? '?refresh=1' : '')).catch(() => readingData || {connected: false, failed: true, entries: []})
-        .then(d => { readingData = d; readingAt = Date.now(); readingLoad = null; return d; });
+        .then(d => { readingData = d; readingAt = d.savedCopy ? 0 : Date.now(); readingLoad = null; return d; });
 }
 let listsData = null, listsAt = 0, listsLoad = null;
 function loadLists(force = false) {
     if (!force && listsData && Date.now() - listsAt < 3 * 60_000) return Promise.resolve(listsData);
     if (!force && listsLoad) return listsLoad;
     return listsLoad = api('/api/lists' + (force ? '?refresh=1' : '')).catch(() => listsData || {connected: false, lists: {}})
-        .then(d => { listsData = d; listsAt = Date.now(); listsLoad = null; return d; });
+        .then(d => { listsData = d; listsAt = d.savedCopy ? 0 : Date.now(); listsLoad = null; return d; });
 }
 const memo = new Map();
 function once(key, ms, make) {
     const hit = memo.get(key);
     if (hit && Date.now() - hit.at < ms) return hit.p;
-    const p = make().catch(e => { memo.delete(key); throw e; });
+    const p = make().then(d => { if (d?.savedCopy) memo.delete(key); return d; }, e => { memo.delete(key); throw e; });
     memo.set(key, {at: Date.now(), p});
     return p;
 }
@@ -1602,11 +1609,30 @@ async function choose(pick) {
     if (M === show) await loadMangaChapters(show, true);
 }
 $('#credit').addEventListener('click', e => { if (e.target.id === 'unpick' && M) choose(null); });
+// The chapter list shown is a saved copy because the answer was slow: asked for again, and drawn when it has changed.
+const freshening = new Set();
+async function freshen(id, old) {
+    if (freshening.has(id)) return;
+    freshening.add(id);
+    try {
+        for (const wait of [6000, 15_000, 40_000]) {
+            await pause(wait);
+            if (M?.id !== id && !(R.on && R.al === id)) return;
+            const d = navigator.onLine ? await loadChapters(id).catch(() => null) : null;
+            if (!d || d.savedCopy) continue;
+            if (JSON.stringify(d.sources) === JSON.stringify(old.sources)) return;
+            if (M?.id === id) { M.data = d; if (currentView === 'manga') { drawSources(); drawChapters(); } }
+            if (R.on && R.al === id) { const run = R.run, cid = R.cid; if (R.pages) { chaptersKnown(d); if (run === R.run && cid === R.cid && R.page >= R.pages.length && $('#rEnd')) $('#rEnd').outerHTML = endCard(); } }
+            return;
+        }
+    } finally { freshening.delete(id); }
+}
 async function loadMangaChapters(show, refresh = false) {
     try {
         const d = await loadChapters(show.id, refresh);
         if (M !== show) return;
         show.data = d;
+        if (d.savedCopy) freshen(show.id, d);
         if (d.picks) takePicks({[show.id]: d.picks}, clockShift, show.id);
         const chosen = picks()[show.id]?.src;
         show.src = chosen && (d.sources[chosen]?.chapters?.length || !d.sources[d.prefer]?.chapters?.length) ? chosen : d.prefer;
@@ -1647,6 +1673,15 @@ function rMessage(text, {bad = false, busy = false, action = null} = {}) {
 }
 rd.msg.addEventListener('click', e => { if (e.target.id === 'rRetry') { const r = {...R}; R.cid = null; openReader(r.al, r.src, r.cid, r.page + 1); } });
 const readerMode = () => { const p = prefs(), saved = library()[R.al]; return saved?.mode || p.mode || (['KR', 'CN', 'TW'].includes(R.info?.country) ? 'strip' : 'paged'); };
+// The chapter list, or a newer one: which chapter this is, and the ones around it.
+function chaptersKnown(data) {
+    const list = data?.sources?.[R.src]?.chapters || [], idx = Rules.position(list, R.cid, library()[R.al]);
+    if (R.ch && idx < 0) return;   // this chapter is not in the newer list: keep what is known
+    Object.assign(R, {list, idx, ch: list[idx] || null, other: data?.sources?.[R.otherSrc]?.chapters || []});
+    const prev = R.list[R.idx - 1], next = nextOf()?.c;
+    $('#rChPrev').disabled = !prev; $('#rChNext').disabled = !next;
+    $('#rChPrevN').textContent = prev ? chLabel(prev) : ''; $('#rChNextN').textContent = next ? chLabel(next) : '';
+}
 async function openReader(al, src, cid, page) {
     document.documentElement.classList.add('reading');
     $('#v-read').hidden = false;
@@ -1665,14 +1700,12 @@ async function openReader(al, src, cid, page) {
     loadReading();
     const [info, data] = await Promise.all([loadInfo(al).catch(() => null), loadChapters(al).catch(() => null)]);
     if (run !== R.run) return;
-    R.info = info; R.list = data?.sources?.[src]?.chapters || []; R.idx = Rules.position(R.list, cid, library()[al]); R.ch = R.list[R.idx] || null;
-    R.other = data?.sources?.[R.otherSrc]?.chapters || [];
+    R.info = info;
+    chaptersKnown(data);
+    if (data?.savedCopy) freshen(al, data);
     $('#rName').textContent = info?.title || library()[al]?.title || '';
     $('#rCh').textContent = R.ch ? (R.ch.n == null ? chLabel(R.ch) : `Ch. ${chLabel(R.ch)}`) : '';
     document.title = `${R.ch ? 'Ch. ' + chLabel(R.ch) + ' · ' : ''}${info?.title || 'Manga'} · Manga`;
-    const prev = R.list[R.idx - 1], next = nextOf()?.c;
-    $('#rChPrev').disabled = !prev; $('#rChNext').disabled = !next;
-    $('#rChPrevN').textContent = prev ? chLabel(prev) : ''; $('#rChNextN').textContent = next ? chLabel(next) : '';
     try {
         const p = await pagesLoad;
         if (run !== R.run) return;

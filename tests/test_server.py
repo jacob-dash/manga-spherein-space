@@ -182,9 +182,9 @@ class MangaDexChapters(Base):
         self.assertEqual([r["key"] for r in got[:4]], ["v1:1", "v1:2", "v1:3", "v2:1"])
         self.assertEqual([r["abs"] for r in got], list(range(1, 10)))   # as AniList counts them
 
-    def test_two_groups_who_did_a_volume_each_lose_nothing(self):
-        got = self.rows(*[md_row(str(n), v, g) for v, g in (("1", "A"), ("2", "B")) for n in (1, 2, 3, 4)])
-        self.assertEqual(len(got), 8)
+    def test_groups_who_did_a_volume_each_lose_nothing(self):
+        got = self.rows(*[md_row(str(n), v, g) for v, g in (("1", "A"), ("2", "B"), ("3", "C")) for n in (1, 2, 3, 4)])
+        self.assertEqual(len(got), 12)
 
     def test_extras_and_chapters_without_a_volume_stay_in_order(self):
         got = self.rows(md_row("0", "2"), md_row("1", "1"), md_row("1", "2"), md_row("1", None), md_row("1.5", "1"), md_row("2", "1"),
@@ -205,6 +205,31 @@ class MangaDexChapters(Base):
         got = self.rows(*[md_row(str(n), "1") for n in range(1, 6)], md_row("1", "2", "B"), *[md_row(str(n), "2") for n in range(6, 11)])
         self.assertEqual([r["n"] for r in got], list(range(1, 11)))
 
+    def test_a_wrong_volume_on_a_title_that_goes_on_does_not_split_it(self):
+        # 1 to 47 in five volumes, 48 opens the sixth, and another group files an old chapter under the sixth.
+        volumes = [md_row(str(n), str(1 + (n - 1) // 10)) for n in range(1, 48)] + [md_row("48", "6")]
+        for wrong in (["40"], ["1"], ["1", "2"], ["46", "47"]):
+            got = self.rows(*volumes, *[md_row(n, "6", "B") for n in wrong])
+            self.assertEqual([r["n"] for r in got], list(range(1, 49)), wrong)
+            self.assertFalse(any("key" in r for r in got), wrong)
+        late = self.rows(*volumes[29:], md_row("40", "6", "B"))   # only a part of the title is there
+        self.assertEqual([server.counted(r) for r in late], list(range(30, 49)))
+
+    def test_a_group_that_files_a_title_under_other_volumes_does_not_split_it(self):
+        got = self.rows(*[md_row(str(n), "1") for n in range(1, 6)], *[md_row(str(n), "2") for n in range(6, 11)],
+                        *[md_row(str(n), "2", "B") for n in range(1, 4)])
+        self.assertEqual([r["n"] for r in got], list(range(1, 11)))
+
+    def test_one_chapter_in_each_volume(self):
+        got = self.rows(*[md_row("1", str(v)) for v in (1, 2, 3, 4)])
+        self.assertEqual([r["abs"] for r in got], [1, 2, 3, 4])
+
+    def test_a_long_title_stays_short_enough_to_be_a_mark(self):
+        row = md_row(None, "1", cid="x")
+        row["attributes"]["title"] = "An extra\u0007 " + "very " * 60 + "long"
+        title = self.rows(row)[0]["title"]
+        self.assertTrue(server._text(title, 120))
+
     def test_old_read_marks_go_to_the_chapter_that_was_shown(self):
         # Marks made before were bare numbers. The list then showed one chapter per number: the biggest group's, then
         # the newest. That row carries the old mark; the ones that were hidden are unread.
@@ -218,7 +243,8 @@ class MangaDexChapters(Base):
         self.assertEqual([r["key"] for r in got if r.get("old") == "2"], ["v2:2"])
 
     def test_marks_made_while_a_title_had_one_volume_stay_on_it(self):
-        got = self.rows(md_row("1", "1", date="2027-01-01"), md_row("2", "1", date="2027-01-02"), md_row("1", "2", date="2027-03-01"))
+        got = self.rows(md_row("1", "1", date="2027-01-01"), md_row("2", "1", date="2027-01-02"),
+                        md_row("1", "2", date="2027-03-01"), md_row("2", "2", date="2027-03-02"))
         self.assertEqual([r["key"] for r in got if r.get("old") == "1"], ["v1:1"])
 
     def test_the_latest_chapter_is_counted_across_volumes(self):
@@ -396,6 +422,13 @@ class LateFinishes(Base):
         self.assertEqual(al.sent, [])
         self.assertTrue(server.mark_read(1, 5, server._now_ms() + 1)["changed"])   # and reading on counts again
 
+    def test_set_by_hand_to_where_it_already_was_counts_too(self):
+        al = self.fake(progress=4, status="CURRENT")
+        before = server._now_ms() - 60_000
+        self.assertFalse(server.set_progress(1, 4)["changed"])
+        self.assertFalse(server.mark_read(1, 9, before)["changed"])
+        self.assertEqual(al.sent, [])
+
     def test_the_same_one_twice_is_sent_once(self):
         al = self.fake(progress=1, status="CURRENT")
         at = server._now_ms()
@@ -426,6 +459,13 @@ class Picks(Base):
         self.assertEqual(server.picks_of(7), {"wc": PICKED, "src": "md"})
         server.save_pick({"id": 7, "wc": None, "at": 3_000})
         self.assertEqual(server.picks_of(7), {"wc": None, "src": "md"})
+
+    def test_one_from_before_picks_were_shared_never_replaces_another(self):
+        now = server._now_ms()
+        server.save_pick({"id": 7, "wc": PICKED, "at": 1, "clock": now - 5_000_000})
+        self.assertEqual(server.PICKS.get("7")["at"]["wc"], 1)
+        server.save_pick({"id": 7, "wc": None, "src": "wc", "at": 1, "clock": now})
+        self.assertEqual(server.picks_of(7), {"wc": PICKED, "src": "wc"})
 
     def test_only_real_ids(self):
         for bad in ({"id": 7, "wc": "x"}, {"id": 7, "md": PICKED}, {"id": 7, "src": "xx"}, {"id": "7", "wc": PICKED}, {"id": 7}):
