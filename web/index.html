@@ -248,7 +248,8 @@ body.searching #tools { display: none; }
 html.reading, html.reading body { overflow: hidden; height: 100%; }
 html.reading header, html.reading nav#tabs { visibility: hidden; }
 .reader { position: fixed; inset: 0; z-index: 60; background: var(--bg); --rt: calc(48px + var(--top)); --rb: calc(52px + env(safe-area-inset-bottom)); }
-.reader.bare { --rt: 0px; --rb: 0px; }
+/* not on the strip: what is read there would move each time the bars come and go */
+.reader.bare #rPaged, .reader.bare #rMsg { --rt: 0px; --rb: 0px; }
 .rbar, .rfoot { position: absolute; left: 0; right: 0; z-index: 3; background: var(--bg); transition: transform .2s ease; }
 .rbar { top: 0; height: calc(48px + var(--top)); padding: var(--top) max(6px, env(safe-area-inset-right)) 0 max(6px, env(safe-area-inset-left)); display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; border-bottom: 1px solid var(--line); }
 .rfoot { bottom: 0; height: calc(52px + env(safe-area-inset-bottom)); padding: 0 max(8px, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(8px, env(safe-area-inset-left)); display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--line); }
@@ -289,7 +290,7 @@ html.reading header, html.reading nav#tabs { visibility: hidden; }
 #rPaged img { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; }
 #rPaged.width { align-items: flex-start; }
 #rPaged.width img { width: 100%; max-width: 1100px; max-height: none; margin: 0 auto; }
-#rStrip { position: absolute; inset: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--rt) 0 var(--rb); overflow-anchor: none; transition: padding .2s; }
+#rStrip { position: absolute; inset: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--rt) 0 var(--rb); overflow-anchor: none; }
 #rStrip img { display: block; width: 100%; max-width: var(--sw, 860px); height: auto; margin: 0 auto; }
 #rStrip.full { --sw: 100%; }
 #rStrip img.ld, #rPaged img.ld { min-height: 70vh; min-width: min(100%, 520px); background: var(--panel); }
@@ -868,7 +869,7 @@ function placeSent(k, sent, answer, v) {
 // (browsers with Background Sync). Emptied once everything has gone.
 let mirrored = false;
 async function mirror() {
-    const left = owner() ? pending() : [];
+    const left = knownGuest() ? [] : pending();   // not known yet (offline): the server decides
     if (!left.length && !mirrored) return;
     try {
         const c = await caches.open('manga-outbox-v1');
@@ -951,7 +952,7 @@ async function saveOffline() {
         return;
     }
     navigator.storage?.persist?.().catch(() => {});
-    let saved = 0;
+    let saved = 0, failed = '';
     for (const c of want) {
         try {
             const job = {cid: c.id, pages: pagesUrl(src, c.id, show.id, saver), api: [pagesUrl(src, c.id, show.id, saver), chaptersUrl(show.id), '/api/info?id=' + show.id]};
@@ -959,9 +960,9 @@ async function saveOffline() {
             write(OFFLINE, {...offline(), [c.id]: {al: show.id, src, cid: c.id, ch: chLabel(c), title: show.info?.title || '', pages: r.total, saver, at: Date.now()}});
             saved++;
             if (M === show) drawChapters();
-        } catch (e) { toast(e.message || 'The chapter could not be saved.'); break; }
+        } catch (e) { failed = e.message || 'The chapter could not be saved.'; break; }
     }
-    if (saved) toast(`Saved ${saved} chapter${saved === 1 ? '' : 's'} for reading offline`);
+    toast(failed ? `Saved ${saved} of ${want.length} chapters. The rest could not be saved: ${failed}` : `Saved ${saved} chapter${saved === 1 ? '' : 's'} for reading offline`);
 }
 async function dropOffline(items) {
     try { await swAsk({type: 'drop', jobs: items.map(o => ({pages: pagesUrl(o.src, o.cid, o.al, o.saver)}))}); } catch {}
@@ -1609,20 +1610,24 @@ async function choose(pick) {
     if (M === show) await loadMangaChapters(show, true);
 }
 $('#credit').addEventListener('click', e => { if (e.target.id === 'unpick' && M) choose(null); });
-// The chapter list shown is a saved copy because the answer was slow: asked for again, and drawn when it has changed.
+// The chapter list is a saved copy because the answer was slow, or did not come: asked for again, and drawn when it has changed.
 const freshening = new Set();
 async function freshen(id, old) {
     if (freshening.has(id)) return;
     freshening.add(id);
     try {
-        for (const wait of [6000, 15_000, 40_000]) {
+        for (const wait of [6000, 15_000, 40_000, 120_000, 300_000]) {
             await pause(wait);
             if (M?.id !== id && !(R.on && R.al === id)) return;
             const d = navigator.onLine ? await loadChapters(id).catch(() => null) : null;
             if (!d || d.savedCopy) continue;
-            if (JSON.stringify(d.sources) === JSON.stringify(old.sources)) return;
+            if (JSON.stringify(d.sources) === JSON.stringify(old?.sources)) return;
             if (M?.id === id) { M.data = d; if (currentView === 'manga') { drawSources(); drawChapters(); } }
-            if (R.on && R.al === id) { const run = R.run, cid = R.cid; if (R.pages) { chaptersKnown(d); if (run === R.run && cid === R.cid && R.page >= R.pages.length && $('#rEnd')) $('#rEnd').outerHTML = endCard(); } }
+            if (R.on && R.al === id) {
+                chaptersKnown(d);
+                if (R.pages && R.page >= R.pages.length - 1) finished();
+                if ($('#rEnd')) { const held = $('#rEnd').contains(document.activeElement); $('#rEnd').outerHTML = endCard(); if (held) tvEnd(); }
+            }
             return;
         }
     } finally { freshening.delete(id); }
@@ -1678,6 +1683,7 @@ function chaptersKnown(data) {
     const list = data?.sources?.[R.src]?.chapters || [], idx = Rules.position(list, R.cid, library()[R.al]);
     if (R.ch && idx < 0) return;   // this chapter is not in the newer list: keep what is known
     Object.assign(R, {list, idx, ch: list[idx] || null, other: data?.sources?.[R.otherSrc]?.chapters || []});
+    $('#rCh').textContent = R.ch ? (R.ch.n == null ? chLabel(R.ch) : `Ch. ${chLabel(R.ch)}`) : '';
     const prev = R.list[R.idx - 1], next = nextOf()?.c;
     $('#rChPrev').disabled = !prev; $('#rChNext').disabled = !next;
     $('#rChPrevN').textContent = prev ? chLabel(prev) : ''; $('#rChNextN').textContent = next ? chLabel(next) : '';
@@ -1702,9 +1708,8 @@ async function openReader(al, src, cid, page) {
     if (run !== R.run) return;
     R.info = info;
     chaptersKnown(data);
-    if (data?.savedCopy) freshen(al, data);
+    if (!data || data.savedCopy) freshen(al, data);
     $('#rName').textContent = info?.title || library()[al]?.title || '';
-    $('#rCh').textContent = R.ch ? (R.ch.n == null ? chLabel(R.ch) : `Ch. ${chLabel(R.ch)}`) : '';
     document.title = `${R.ch ? 'Ch. ' + chLabel(R.ch) + ' · ' : ''}${info?.title || 'Manga'} · Manga`;
     try {
         const p = await pagesLoad;
@@ -1845,7 +1850,7 @@ function step(by) {
 }
 // Reaching the last page finishes a chapter: noted here, and AniList moves up to it.
 async function finished() {
-    if (R.finished) return;
+    if (R.finished || (!R.ch && !R.list.length)) return;   // which chapter this is is not known yet: freshen comes back here
     R.finished = true;
     const run = R.run, label = R.ch ? chLabel(R.ch) : null, mark = R.ch ? Rules.mark(R.ch) : null, saved = library()[R.al] || {};
     remember(R.al, {src: R.src, cid: R.cid, ch: label || '?', n: R.ch ? chNum(R.ch) : null, p: R.pages.length, total: R.pages.length, done: true, read: mark ? [...new Set([...(saved.read || []), mark])] : saved.read || []},
