@@ -16,6 +16,10 @@ Standard library only.
                                    the new member go to a temp file that replaces it, so a failure leaves it intact
     read_lines(path)               lines of a .jsonl or .jsonl.gz file
     health(ok=True, **extra)       the /healthz body: {"ok": ..., **extra}
+    request_line(method, route, status, ms, traceparent=None)
+                                   one request as a log line: "request GET /api/leads/:id 500 12ms trace_id=<32 hex>".
+                                   route is the route's template, never the address asked for: a query is cut off and
+                                   segments that look like values become :x, but a plain word (/u/jane) would stay
     now_ms(), iso(ms)              storage timestamps are integer ms; wire timestamps are ISO 8601 UTC
     connect_sqlite(path)           sqlite3 connection with WAL, synchronous=NORMAL, busy timeout, foreign keys
     migrate(conn, steps)           run schema steps past PRAGMA user_version, one transaction each
@@ -28,6 +32,7 @@ from __future__ import annotations
 import datetime as _dt
 import gzip
 import json
+import math
 import os
 import re
 import sqlite3
@@ -148,6 +153,22 @@ def read_lines(path) -> list[str]:
 
 def health(ok: bool = True, **extra) -> dict:
     return {"ok": bool(ok), **extra}
+
+
+# The same cleaning as route_of/trace_of in sphere_errors.py (each file is vendored on its own); clients/kit-vectors.json.
+_SEGMENT = re.compile(r"(?:[a-z][a-z._-]{0,23}|:[A-Za-z_]{1,24}|\{\*?[A-Za-z_]{1,24}\}|\*)\Z")
+_TRACE = re.compile(r"[0-9a-f]{2}-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}\Z")
+
+
+def request_line(method, route, status, ms, traceparent=None) -> str:
+    path = re.split(r"[?#]", str(route or ""), maxsplit=1)[0]
+    path = "/".join(s if not s or _SEGMENT.match(s) else ":x" for s in path.split("/")[:9])[:160]
+    method = method if re.match(r"[A-Z]{3,7}\Z", str(method or "")) else "-"
+    status = int(status) if isinstance(status, int) and 100 <= status <= 599 else "-"
+    trace = _TRACE.match(str(traceparent or ""))
+    tail = f" trace_id={trace.group(1)}" if trace and trace.group(1).strip("0") else ""
+    ms = max(0, int(ms)) if isinstance(ms, (int, float)) and math.isfinite(ms) else 0
+    return f"request {method} {path or '-'} {status} {ms}ms{tail}"
 
 
 def now_ms() -> int:
